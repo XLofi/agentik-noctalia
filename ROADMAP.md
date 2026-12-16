@@ -8,7 +8,7 @@ Agentik is one free, MIT-licensed Noctalia plugin maintained in this repository.
 - Keep the bundled Python runtime readable and document every process, filesystem, and network boundary.
 - Preserve Jakub Antalik's Thinking Orbs copyright and MIT notice in source and distributions.
 - Generate the attributed 30 FPS pack in the user's cache; permit users to replace it with an optional attributed 60 FPS pack.
-- Keep `plugin_api = 24` while command execution uses argv tables.
+- Target Noctalia 5.4 or newer for content-sized panels and native container colors (plugin API 43).
 - Build the exact upstream directory with `scripts/build_submission.py`.
 
 ## Quality

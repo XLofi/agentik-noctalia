@@ -28,7 +28,10 @@ local chat_event_limit = CHAT_RENDERED_EVENTS
 local sessions = noctalia.state.get("sessions") or { active = 0, sessions = {} }
 local frame = 0
 local chat_open = false
+local chat_picker_open = false
+local chat_fork = false
 local chat_busy = false
+local chat_loading = false
 local expanded_chat_output = {}
 local chat_messages = {}
 local chat_events = {}
@@ -69,105 +72,18 @@ end
 -- Bridge output is emitted only after the journal is processed; a large
 -- session can take several seconds, past runAsync's 5 s default timeout.
 
-local function configured_bool(key, default)
-    local value = noctalia.getConfig(key)
-    if value == nil then return default end
-    return value == true or value == "true"
-end
-local valid_states = {
-    working = true, searching = true, solving = true, listening = true, connecting = true,
-    weaving = true, composing = true, breathing = true, shaping = true, done = true,
-}
+local Session = require("./session_ui.luau")
+local configured_bool = Session.configured_bool
+local model_name = Session.model_name
+local copy_response = Session.copy_response
+Session.refresh(sessions.sessions or {})
 
-local function state_of(item)
-    local state = item and item.state
-    return valid_states[state] and state or "working"
-end
-
-local function state_label(item)
-    local state = state_of(item)
-    if state == "searching" then return noctalia.tr("ui.state_searching") end
-    if state == "solving" then return noctalia.tr("ui.state_solving") end
-    if state == "listening" then return noctalia.tr("ui.state_listening") end
-    if state == "connecting" then return noctalia.tr("ui.state_connecting") end
-    if state == "weaving" then return noctalia.tr("ui.state_weaving") end
-    if state == "composing" then return noctalia.tr("ui.state_composing") end
-    if state == "breathing" then return noctalia.tr("ui.state_breathing") end
-    if state == "shaping" then return noctalia.tr("ui.state_shaping") end
-    if state == "done" then return noctalia.tr("ui.state_done") end
-    return noctalia.tr("ui.state_working")
-end
-
-local function state_description(item)
-    return noctalia.tr("ui.state_description", {
-        harness = string.upper(tostring(item.harness or "omp")),
-        state = state_label(item),
-        activity = tostring(item.activity or noctalia.tr("ui.state_working")),
+local function session_orb(state, moving)
+    return orb_image({
+        path = ORB_DIR .. "/" .. state .. "-20-" .. tostring(moving and frame or 0) .. ".svg",
+        width = 20,
+        height = 20,
     })
-end
-
-
-local function elapsed(seconds)
-    seconds = math.max(0, math.floor(tonumber(seconds) or 0))
-    if seconds < 60 then return tostring(seconds) .. "s" end
-    local minutes = math.floor(seconds / 60)
-    if minutes < 60 then
-        return tostring(minutes) .. "m" .. (seconds % 60 > 0 and " " .. tostring(seconds % 60) .. "s" or "")
-    end
-    return tostring(math.floor(minutes / 60)) .. "h" .. (minutes % 60 > 0 and " " .. tostring(minutes % 60) .. "m" or "")
-end
-
-local function attention_of(item)
-    local attention = item and item.attention
-    if attention == "blocked" or attention == "waiting" then return attention end
-    return "active"
-end
-
-
-local function attention_label(item)
-    local status = item and item.status
-    if status == "failed" then return noctalia.tr("ui.status_failed") end
-    if status == "cancelled" then return noctalia.tr("ui.status_cancelled") end
-    if status == "completed" then return noctalia.tr("ui.status_completed") end
-    if item and item.exited ~= nil then return noctalia.tr("ui.status_completed") end
-    if item.quiet == true then return noctalia.tr("ui.idle", { time = elapsed(item.idle) }) end
-    local attention = attention_of(item)
-    if attention == "blocked" then return noctalia.tr("ui.attention_blocked") end
-    if attention == "waiting" then return noctalia.tr("ui.attention_waiting") end
-    return noctalia.tr("ui.status_running")
-end
-
-local function attention_color(item)
-    local status = item and item.status
-    if status == "failed" then return "error" end
-    if status == "cancelled" or status == "completed" then return "secondary" end
-    if item.quiet == true then return "on_surface_variant" end
-    local attention = attention_of(item)
-    if attention == "blocked" then return "error" end
-    if attention == "waiting" then return "secondary" end
-    return configured_bool("high_contrast", false) and "on_surface" or "on_surface_variant"
-end
-
-local function model_name(model)
-    if model == nil or model == "" then return nil end
-    local slash = string.find(model, "/", 1, true)
-    if slash then
-        local name = string.sub(model, slash + 1)
-        if name ~= "" then return name end
-    end
-    return model
-end
-
-local function display_label(item)
-    local choice = noctalia.getConfig("display_label")
-    local fallback = item.project or "terminal"
-    if choice == "agent" then
-        return item.agent or fallback
-    end
-    if choice == "model" then
-        return model_name(item.model) or fallback
-    end
-    return fallback
 end
 
 local function frame_index()
@@ -175,48 +91,17 @@ local function frame_index()
     return math.floor(noctalia.nowMs() * FRAME_RATE / 1000) % FRAME_COUNT
 end
 
-
 local function chat_stream_animating()
-    if configured_bool("reduce_motion", false) then return false end
+    if not chat_busy or configured_bool("reduce_motion", false) then return false end
     return chat_stream_revealed < (utf8.len(chat_stream_target) or 0)
 end
 
 local function needs_orb_animation()
     if configured_bool("reduce_motion", false) then return false end
-    return chat_stream_animating() or #(sessions.sessions or {}) > 0
-end
-local function copy_response(response)
-    noctalia.runAsync({"wl-copy", response})
+    if chat_open then return chat_selected and not chat_picker_open and chat_stream_animating() end
+    return ORBS_READY and Session.animating()
 end
 
-local function proposal_actions(item)
-    if attention_of(item) == "active" or type(item.propositions) ~= "table" then
-        return nil
-    end
-    local buttons = {}
-    for index, proposition in ipairs(item.propositions) do
-        if type(proposition) == "table" and type(proposition.value) == "string" then
-            local response = proposition.value
-            local label = type(proposition.label) == "string" and proposition.label or response
-            table.insert(buttons, ui.button({
-                text = response,
-                controlSize = "sm",
-                variant = "ghost",
-                tooltip = noctalia.tr("ui.copy_choice", { choice = label }),
-                onClick = function() copy_response(response) end,
-            }))
-        end
-    end
-    if #buttons == 0 then return nil end
-    table.insert(buttons, ui.button({
-        text = noctalia.tr("ui.custom_response"),
-        controlSize = "sm",
-        variant = "ghost",
-        tooltip = noctalia.tr("ui.copy_custom_response"),
-        onClick = function() copy_response("Custom: ") end,
-    }))
-    return ui.row({ gap = 2 }, buttons)
-end
 local function hex_encode(value)
     local encoded = {}
     for index = 1, #value do
@@ -278,7 +163,7 @@ end
 local function model_picker()
     local options = model_options()
     local children = {
-        ui.row({ gap = 2, align = "center" }, {
+        ui.row({ gap = 4, align = "center" }, {
             ui.input({
                 key = "desktop-chat-model-" .. tostring(chat_new_harness) .. "-" .. tostring(chat_model_input_revision),
                 width = 304,
@@ -325,10 +210,10 @@ local function model_picker()
             end
         end
         if #choices > 0 then
-            table.insert(children, ui.scroll({ width = 340, height = 144, gap = 2 }, choices))
+            table.insert(children, ui.scroll({ width = 340, height = 144, gap = 4 }, choices))
         end
     end
-    return ui.column({ gap = 2 }, children)
+    return ui.column({ gap = 4 }, children)
 end
 
 local function sync_chat_stream_animation()
@@ -351,7 +236,7 @@ local function sync_chat_stream_animation()
 end
 
 local function animated_chat_text(message, index)
-    if chat_busy and index == #chat_messages and message.role == "assistant" then
+    if chat_busy and not configured_bool("reduce_motion", false) and index == #chat_messages and message.role == "assistant" then
         local offset = utf8.offset(chat_stream_target, chat_stream_revealed + 1)
         return offset == nil and chat_stream_target or chat_stream_target:sub(1, offset - 1)
     end
@@ -370,6 +255,7 @@ local function advance_chat_stream_animation(delta_ms)
 end
 
 local function apply_chat_result(result)
+    chat_loading = false
     local payload = noctalia.json.decode(result.stdout or "")
     chat_busy = type(payload) == "table" and payload.busy == true
     if type(payload) ~= "table" then
@@ -398,6 +284,7 @@ local function apply_chat_result(result)
     if type(payload.harnesses) == "table" then chat_harnesses = payload.harnesses end
     if type(payload.health) == "table" then chat_health = payload.health end
     chat_selected = payload.selected == true
+    chat_fork = payload.mode == "fork"
     chat_session_title = payload.title
     chat_session_cwd = payload.cwd
     chat_session_model = payload.model
@@ -422,12 +309,12 @@ local function apply_chat_result(result)
     else
         chat_error = tostring(payload.error or noctalia.tr("ui.chat_error"))
     end
-    desktopWidget.setNeedsFrameTick(needs_orb_animation())
     update()
 end
 
 local function load_chat()
     if chat_busy then return end
+    chat_loading = true
     chat_scroll_to_bottom_on_load = true
     chat_busy = true
     noctalia.runAsync(
@@ -457,6 +344,10 @@ local function submit_chat(value)
 end
 local function select_chat_session(path)
     if chat_busy or type(path) ~= "string" then return end
+    chat_loading = true
+    chat_draft = ""
+    chat_picker_open = false
+    chat_draft = ""
     chat_scroll_to_bottom_on_load = true
     chat_busy = true
     chat_error = nil
@@ -468,9 +359,28 @@ local function select_chat_session(path)
     )
 end
 
+local function open_session_chat(session_id)
+    if chat_busy or type(session_id) ~= "string" or session_id == "" then return end
+    chat_open = true
+    chat_loading = true
+    chat_picker_open = false
+    chat_busy = true
+    chat_error = nil
+    chat_scroll_to_bottom_on_load = true
+    update()
+    noctalia.runAsync(
+        {"python3", chat_bridge, "select-id", hex_encode(session_id)},
+        apply_chat_result,
+        chat_bridge_timeout_ms
+    )
+end
+
 local function start_chat_session(cwd)
     local path = tostring(cwd or ""):match("^%s*(.-)%s*$")
     if chat_busy or path == "" or chat_new_harness == nil or chat_new_model == nil then return end
+    chat_picker_open = false
+    chat_draft = ""
+    chat_loading = true
     chat_scroll_to_bottom_on_load = true
     chat_busy = true
     chat_error = nil
@@ -599,7 +509,6 @@ local function apply_chat_status(result)
     if changed then update() end
 end
 
-
 local function chat_error_label()
     if chat_error == nil then return nil end
     return ui.label({
@@ -609,7 +518,6 @@ local function chat_error_label()
         maxLines = 3,
     })
 end
-
 
 local function target_matches(target)
     if chat_target_filter:match("%S") == nil then return true end
@@ -627,7 +535,7 @@ local function chat_picker()
             shown = shown + 1
             if shown > 12 then break end
         local available = target.resumable == true or target.forkable == true
-        local status = target.resumable == true
+        local status = not available and noctalia.tr("ui.chat_unavailable") or target.resumable == true
             and noctalia.tr("ui.chat_ready")
             or (target.active == true and noctalia.tr("ui.chat_fork_active")
                 or noctalia.tr("ui.chat_fork_snapshot"))
@@ -635,8 +543,8 @@ local function chat_picker()
         if type(target.model) == "string" then detail = detail .. " · " .. model_name(target.model) end
         table.insert(target_rows, ui.column({
             key = "desktop-chat-target-" .. tostring(target.id or index),
-            gap = 1,
-            paddingV = 2,
+            gap = 4,
+            paddingV = 4,
         }, {
             ui.button({
                 text = tostring(target.title or target.id or noctalia.tr("ui.chat_session")),
@@ -646,8 +554,8 @@ local function chat_picker()
             }),
             ui.label({
                 text = detail .. " · " .. status,
-                color = available and "on_surface_variant" or "secondary",
-                fontSize = 11,
+                color = available and Session.secondary_text() or "secondary",
+                fontSize = 12,
                 maxLines = 1,
             }),
         }))
@@ -656,18 +564,19 @@ local function chat_picker()
     if #target_rows == 0 then
         table.insert(target_rows, ui.label({
             text = noctalia.tr("ui.chat_no_sessions"),
-            color = "on_surface_variant",
+            color = Session.secondary_text(),
         }))
     end
     local children = {
+        ui.label({ text = noctalia.tr("ui.chat_new"), fontSize = 15, fontWeight = "bold" }),
         ui.label({
             text = noctalia.tr("ui.chat_picker_help"),
-            color = "on_surface_variant",
+            color = Session.secondary_text(),
             maxWidth = 400,
             maxLines = 3,
         }),
-        ui.row({ gap = 6, align = "center" }, {
-            ui.label({ text = noctalia.tr("ui.chat_harness"), width = 80, color = "on_surface_variant" }),
+        ui.row({ gap = 8, align = "center" }, {
+            ui.label({ text = noctalia.tr("ui.chat_harness"), width = 80, color = Session.secondary_text() }),
             ui.select({
                 key = "desktop-chat-harness",
                 options = harness_options(),
@@ -686,13 +595,14 @@ local function chat_picker()
                 end,
             }),
         }),
-        ui.row({ gap = 6, align = "center" }, {
-            ui.label({ text = noctalia.tr("ui.chat_model"), width = 80, color = "on_surface_variant" }),
+        ui.row({ gap = 8, align = "center" }, {
+            ui.label({ text = noctalia.tr("ui.chat_model"), width = 80, color = Session.secondary_text() }),
             model_picker(),
         }),
-        ui.row({ gap = 6, align = "center" }, {
+        ui.row({ gap = 8, align = "center" }, {
             ui.input({
                 width = 345,
+                key = "new-session-path",
                 value = chat_new_cwd,
                 placeholder = noctalia.tr("ui.chat_project_placeholder"),
                 enabled = not chat_busy,
@@ -726,7 +636,7 @@ local function chat_picker()
                 update()
             end,
         }),
-        ui.scroll({ width = 420, height = 360, gap = 2 }, target_rows),
+        ui.scroll({ width = 420, height = 360, gap = 4 }, target_rows),
     }
     if type(chat_health) == "table" then
         local detail = chat_health.ready == true
@@ -734,8 +644,8 @@ local function chat_picker()
             or tostring((chat_health.issues or {})[1] or noctalia.tr("ui.health_not_ready"))
         table.insert(children, 1, ui.column({
             paddingH = 8,
-            paddingV = 6,
-            radius = 8,
+            paddingV = 8,
+            radius = 10,
             fill = chat_health.ready == true and "primary/0.10" or "error/0.10",
         }, {
             ui.label({
@@ -744,7 +654,7 @@ local function chat_picker()
                 color = chat_health.ready == true and "primary" or "error",
                 fontWeight = "bold",
             }),
-            ui.label({ text = detail, color = "on_surface_variant", maxLines = 2 }),
+            ui.label({ text = detail, color = Session.secondary_text(), maxLines = 2 }),
         }))
     end
     local error_label = chat_error_label()
@@ -752,7 +662,7 @@ local function chat_picker()
     if chat_busy then
         table.insert(children, ui.label({ text = noctalia.tr("ui.chat_loading"), color = "secondary" }))
     end
-    return ui.column({ key = "chat-picker", gap = 6, paddingV = 4 }, children)
+    return ui.column({ key = "chat-picker", gap = 8, paddingV = 4 }, children)
 end
 
 -- Lightweight markdown rendering for the discussion feed. The installed
@@ -821,7 +731,7 @@ local function chat_body_labels(text)
                     text = code_line,
                     maxWidth = 400,
                     maxLines = 6,
-                    color = "on_surface_variant",
+                    color = Session.secondary_text(),
                 })
             end
         elseif block.kind == "heading" then
@@ -872,15 +782,15 @@ local function chat_choice_event(event, index)
                         tooltip = noctalia.tr("ui.copy_choice", { choice = label }),
                         onClick = function() copy_response(response) end,
                     }),
-                    ui.label({ text = label, color = "on_surface_variant", maxWidth = 320, maxLines = 3 }),
+                    ui.label({ text = label, color = Session.secondary_text(), maxWidth = 320, maxLines = 3 }),
                 }))
             end
         end
     end
     return ui.column({
         key = "chat-choice-" .. tostring(event.sequence or event.id or index),
-        gap = 3,
-        paddingV = 3,
+        gap = 4,
+        paddingV = 4,
     }, rows)
 end
 
@@ -905,10 +815,10 @@ local function chat_tool_output_event(event, index)
     local _, lines = text:gsub("\n", "\n")
     return ui.column({
         key = "chat-output-" .. key,
-        gap = 3,
-        paddingV = 3,
+        gap = 4,
+        paddingV = 4,
     }, {
-        ui.row({ gap = 3, align = "center" }, {
+        ui.row({ gap = 4, align = "center" }, {
             ui.label({
                 text = chat_event_label("tool_output", event.tool),
                 color = event.error == true and "error" or "secondary",
@@ -937,7 +847,7 @@ local function chat_tool_output_event(event, index)
         }),
         ui.label({
             text = text,
-            color = "on_surface_variant",
+            color = Session.secondary_text(),
             maxWidth = 400,
             maxLines = expanded and math.max(4, lines + 1) or 4,
         }),
@@ -952,10 +862,10 @@ local function chat_todo_update_event(event, index)
             fontWeight = "bold",
         }),
     }
-    if type(event.completed) == "number" and type(event.total) == "number" then
+    if Session.valid_progress(event.completed, event.total) then
         table.insert(rows, ui.label({
             text = noctalia.tr("ui.todo_progress", { completed = event.completed, total = event.total }),
-            color = "on_surface_variant",
+            color = Session.secondary_text(),
         }))
     end
     if tostring(event.text or "") ~= "" then
@@ -963,23 +873,21 @@ local function chat_todo_update_event(event, index)
     end
     return ui.column({
         key = "chat-todo-" .. chat_event_key(event, index),
-        gap = 2,
-        paddingV = 3,
+        gap = 4,
+        paddingV = 4,
     }, rows)
 end
-
 
 local function chat_session_exit_event(event, index)
     return ui.column({
         key = "chat-exit-" .. chat_event_key(event, index),
-        gap = 2,
-        paddingV = 3,
+        gap = 4,
+        paddingV = 4,
     }, {
         ui.label({ text = noctalia.tr("ui.done"), color = "primary", fontWeight = "bold" }),
         ui.label({ text = noctalia.tr("ui.chat_event_session_exit"), maxWidth = 400, maxLines = 2 }),
     })
 end
-
 
 local function chat_feed_event(event, index)
     local kind = tostring(event.kind or "event")
@@ -999,8 +907,8 @@ local function chat_feed_event(event, index)
     end
     return ui.column({
         key = "chat-event-" .. tostring(event.sequence or event.id or index),
-        gap = 2,
-        paddingV = 3,
+        gap = 4,
+        paddingV = 4,
     }, {
         ui.label({
             text = title,
@@ -1009,7 +917,7 @@ local function chat_feed_event(event, index)
         }),
         ui.label({
             text = text,
-            color = kind == "thinking" and "on_surface_variant" or nil,
+            color = kind == "thinking" and Session.secondary_text() or nil,
             maxWidth = 400,
             maxLines = 3,
         }),
@@ -1017,12 +925,13 @@ local function chat_feed_event(event, index)
 end
 
 local function chat_view()
-    if not chat_selected then return chat_picker() end
+    if chat_loading then return ui.label({ text = noctalia.tr("ui.chat_loading_conversation"), color = "secondary" }) end
+    if chat_picker_open or not chat_selected then return chat_picker() end
     local transcript = {}
     if #chat_events == 0 and #chat_messages == 0 then
         table.insert(transcript, ui.label({
             text = noctalia.tr("ui.chat_empty"),
-            color = "on_surface_variant",
+            color = Session.secondary_text(),
             maxWidth = 400,
             maxLines = 3,
         }))
@@ -1046,15 +955,15 @@ local function chat_view()
             local role = message.role == "user" and noctalia.tr("ui.chat_you") or noctalia.tr("ui.chat_assistant")
             table.insert(transcript, ui.column({
                 key = "chat-message-" .. tostring(index),
-                gap = 2,
-                paddingV = 3,
+                gap = 4,
+                paddingV = 4,
             }, {
                 ui.label({
                     text = role,
                     color = message.role == "user" and "primary" or "secondary",
                     fontWeight = "bold",
                 }),
-                ui.column({ gap = 1 }, chat_body_labels(animated_chat_text(message, index))),
+                ui.column({ gap = 4 }, chat_body_labels(animated_chat_text(message, index))),
             }))
         end
     end
@@ -1063,6 +972,9 @@ local function chat_view()
             text = noctalia.tr("ui.chat_thinking"),
             color = "secondary",
         }))
+    end
+    if chat_fork then
+        table.insert(transcript, ui.label({ text = noctalia.tr("ui.chat_fork_snapshot"), color = "secondary" }))
     end
     if chat_terminal_owns_session then
         table.insert(transcript, ui.label({
@@ -1081,15 +993,15 @@ local function chat_view()
     if type(chat_session_harness) == "string" then
         detail = chat_session_harness .. " · " .. detail
     end
-    return ui.column({ key = "chat", gap = 6, paddingV = 4 }, {
-        ui.row({ gap = 6, align = "center" }, {
-            ui.column({ gap = 1, flexGrow = 1 }, {
+    return ui.column({ key = "chat", gap = 8, paddingV = 4 }, {
+        ui.row({ gap = 8, align = "center" }, {
+            ui.column({ gap = 4, flexGrow = 1 }, {
                 ui.label({
                     text = tostring(chat_session_title or noctalia.tr("ui.chat_session")),
                     fontWeight = "bold",
                     maxLines = 1,
                 }),
-                ui.label({ text = detail, color = "on_surface_variant", fontSize = 11, maxLines = 1 }),
+                ui.label({ text = detail, color = Session.secondary_text(), fontSize = 12, maxLines = 1 }),
             }),
             ui.button({
                 text = noctalia.tr("ui.chat_open_terminal"),
@@ -1113,11 +1025,11 @@ local function chat_view()
             stickToBottom = true,
             scrollToBottomRev = chat_scroll_revision,
         }, transcript),
-        ui.row({ gap = 6, align = "center" }, {
+        ui.row({ gap = 8, align = "center" }, {
             ui.input({
                 key = "chat-input-" .. tostring(chat_input_revision),
                 width = 340,
-                value = "",
+                value = chat_draft,
                 placeholder = noctalia.tr("ui.chat_placeholder"),
                 enabled = chat_writable(),
                 focus = true,
@@ -1138,101 +1050,48 @@ local function chat_view()
     })
 end
 
+local function show_sessions()
+    chat_open = false
+    update()
+end
 
-local function session_row(item, show_task)
-    local details = {
-        ui.label({ text = display_label(item), fontWeight = "bold", maxLines = 1 }),
-    }
-    if show_task and item.task and item.task ~= "" then
-        table.insert(details, ui.label({
-            text = tostring(item.task),
-            color = "primary",
-            maxLines = 1,
-        }))
-    end
-    table.insert(details, ui.label({
-        text = state_description(item),
-        color = "on_surface_variant",
-        maxLines = 1,
-    }))
-    local orb_frame = frame
-    local row = {
-        orb_image({
-            path = ORB_DIR .. "/" .. state_of(item) .. "-20-" .. tostring(orb_frame) .. ".svg",
-            width = 20,
-            height = 20,
-        }),
-        ui.column({ gap = 2, flexGrow = 1 }, details),
-        ui.label({
-            text = attention_label(item),
-            color = attention_color(item),
-        }),
-    }
-    local actions = proposal_actions(item)
-    if actions then table.insert(row, actions) end
-    return ui.row({ gap = 8, align = "center", paddingV = 2 }, row)
+local function show_chat(new_session)
+    if chat_open and chat_picker_open == new_session then return end
+    chat_open = true
+    chat_picker_open = new_session
+    load_chat()
+    update()
 end
 
 local function render()
-    local active = tonumber(sessions.active) or 0
-    local show_task = configured_bool("show_task", true)
-    local children = {}
-    local items = sessions.sessions or {}
-    local header_icon
-    if #items > 0 then
-        local header_frame = frame
-        header_icon = orb_image({
-            path = ORB_DIR .. "/" .. state_of(items[1]) .. "-20-" .. tostring(header_frame) .. ".svg",
-            width = 20,
-            height = 20,
+    local enabled = configured_bool("chat_enabled", true)
+    local in_chat = enabled and chat_open
+    local header = Session.header({
+        title = "Agentik", active = tonumber(sessions.active) or 0,
+        in_chat = in_chat, busy = chat_busy, sessions = show_sessions,
+        chat = enabled and function() show_chat(false) end,
+        new = function() show_chat(true) end,
+    })
+    local content
+    if in_chat then
+        content = chat_view()
+    else
+        local rows, scroll = Session.body({
+            orb = session_orb, redraw = update, busy = chat_busy,
+            chat = enabled and open_session_chat,
         })
-    else
-        header_icon = ui.glyph({ name = "sparkles", size = 18, color = "secondary" })
+        content = scroll and ui.scroll({ key = "session-scroll", height = 440, gap = 8 }, rows)
+            or ui.column({ key = "sessions", gap = 8 }, rows)
     end
-    local header = {
-        header_icon,
-        ui.label({
-            text = noctalia.trp("ui.active_agents", active),
-            fontWeight = "bold",
-            flexGrow = 1,
-            maxLines = 1,
-        }),
-    }
-    if configured_bool("chat_enabled", true) then
-        table.insert(header, ui.button({
-            text = chat_open and noctalia.tr("ui.chat_close") or noctalia.tr("ui.chat_open"),
-            variant = chat_open and "secondary" or "ghost",
-            controlSize = "sm",
-            onClick = function()
-                chat_open = not chat_open
-                if chat_open then load_chat() end
-                update()
-            end,
-        }))
-    end
-    table.insert(children, ui.row({ gap = 8, align = "center", paddingV = 4 }, header))
-    if #items == 0 then
-        table.insert(children, ui.label({
-            text = noctalia.tr("ui.no_sessions"),
-            color = "on_surface_variant",
-        }))
-    else
-        for i = 1, #items do
-            table.insert(children, session_row(items[i], show_task))
-        end
-    end
-    if chat_open and configured_bool("chat_enabled", true) then
-        table.insert(children, chat_view())
-    end
-    desktopWidget.render(ui.column({ gap = 2, padding = 6 }, children))
+    desktopWidget.setNeedsFrameTick(needs_orb_animation())
+    desktopWidget.render(ui.column({ width = 456, gap = 12, padding = 12 }, { header, content }))
 end
+
 function update()
     local active = tonumber(sessions.active) or 0
     noctalia.setUpdateInterval((chat_busy or (chat_open and chat_selected) or active > 0) and 1000 or 5000)
-    desktopWidget.setNeedsFrameTick(needs_orb_animation())
     render()
 end
-
 
 function onFrameTick(delta_ms)
     if not needs_orb_animation() then
@@ -1240,7 +1099,7 @@ function onFrameTick(delta_ms)
         return
     end
     local next_frame = frame_index()
-    local animated = chat_open and advance_chat_stream_animation(delta_ms)
+    local animated = chat_open and advance_chat_stream_animation(tonumber(delta_ms) or 0)
     if next_frame == frame and not animated then return end
     frame = next_frame
     render()
@@ -1248,10 +1107,10 @@ end
 
 noctalia.state.watch("sessions", function(value)
     sessions = value or { active = 0, sessions = {} }
+    Session.refresh(sessions.sessions or {})
     local active = tonumber(sessions.active) or 0
     noctalia.setUpdateInterval((chat_busy or active > 0) and 1000 or 5000)
-    desktopWidget.setNeedsFrameTick(needs_orb_animation())
-    if needs_orb_animation() then frame = frame_index() end
+    frame = frame_index()
     render()
 end)
 
@@ -1271,7 +1130,6 @@ noctalia.state.watch("agentik_orbs", function(value)
     FRAME_COUNT = frame_count
     ORBS_READY = true
     frame = frame_index()
-    desktopWidget.setNeedsFrameTick(needs_orb_animation())
     render()
 end)
 
@@ -1279,6 +1137,5 @@ noctalia.state.watch("agentik_chat_status", function(result)
     if type(result) == "table" then apply_chat_status(result) end
 end)
 
-if needs_orb_animation() then frame = frame_index() end
-desktopWidget.setNeedsFrameTick(needs_orb_animation())
+frame = frame_index()
 render()

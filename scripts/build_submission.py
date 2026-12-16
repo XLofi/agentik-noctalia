@@ -19,6 +19,10 @@ FILES = (
     "omp_sessions.py",
     "panel.luau",
     "plugin.toml",
+    "session_ui.luau",
+    "screenshot.png",
+    "screenshot-light.png",
+    "demo.gif",
     "thumbnail.webp",
     "widget.luau",
 )

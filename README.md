@@ -2,7 +2,12 @@
 
 Agentik is a local-first Noctalia control surface for coding agents. It monitors Oh My Pi and optional Hermes Agent sessions, shows their current lifecycle and work state, and opens safe harness-native chat or terminal workflows without taking ownership away from an active terminal.
 
-![Agentik session panel](thumbnail.webp)
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="screenshot-light.png">
+  <img src="screenshot.png" width="640" alt="Agentik showing a session waiting for input, work in progress and a finished task">
+</picture>
+
+[Dark theme](screenshot.png) · [Light theme](screenshot-light.png) · [Watch the session list update](demo.gif) (sample sessions)
 
 ## Plugin
 
@@ -18,6 +23,8 @@ Agentik is a local-first Noctalia control surface for coding agents. It monitors
 3. Click the widget to open the session panel.
 4. Optionally add **Agentik Desktop Agents** through the desktop-widget editor.
 
+Choose **Attention** to isolate requests for input. **Respond** opens the session in chat; it does not send anything. Expand a row to see activity, timing and project actions. **New session** opens the harness and project picker.
+
 Open or toggle the panel from a terminal or compositor binding:
 
 ```sh
@@ -28,7 +35,7 @@ The panel can continue a completed OMP session, fork a session that is active el
 
 ## Requirements
 
-- Noctalia plugin API 24 or newer.
+- Noctalia 5.4 or newer (plugin API 43).
 - `python3` on `PATH`. The monitor and chat bridge are Python programs launched by Noctalia.
 - `omp` on `PATH`, or `OMP_BIN` set to its executable. OMP supplies the required session journal and chat workflows.
 - Optional: `hermes` on `PATH`, or `HERMES_BIN` set to its executable, to monitor and launch Hermes Agent sessions.
@@ -40,20 +47,22 @@ The panel can continue a completed OMP session, fork a session that is active el
 
 | Setting | Default | Effect |
 | --- | --- | --- |
-| Show current task | On | Shows the active OMP todo item in session rows |
+| Show current task | On | Shows the task as the title and progress when the session reports a total |
 | Show attention state | On | Shows running, waiting, blocked, completed, failed, or cancelled status |
-| Primary label | Project | Selects project, agent session name, or model name |
-| Sort order | Running time | Selects running-time or attention-first ordering |
+| Session label | Project | Identifies a task by project, agent session name, or model |
+| Sort order | Running time | Requests always come first. Attention first puts blocked sessions before waiting ones. |
 | Needs attention only | Off | Restricts the panel to waiting and blocked sessions |
 | Excluded projects | Empty | Comma-separated project names or full paths omitted from monitoring and chat |
 | Enable coding session chat | On | Enables session selection, transcript, model, send, cancel, and terminal controls |
 | Reduce motion | Off | Uses static orb frames and reveals assistant text immediately |
 | Increase contrast | Off | Strengthens session backgrounds and text contrast |
-| Show displayed-agent number | On | Shows the current agent ordinal in the bar widget |
-| Show intent state | On | Shows the inferred work state in the bar widget |
+| Show active agent count | On | Shows the total active count on horizontal bars |
+| Show intent state | On | Shows a short status and available task progress in the bar |
 | Notify on attention needed | Off | Notifies when a known active agent changes to waiting or blocked |
 | Notification cooldown | 300 seconds | Limits attention-notification frequency |
-| Privacy notifications | Off | Removes project and task names from notification bodies |
+| Privacy notifications | Off | Hides session details in notifications and bar tooltips |
+
+The bar keeps the total active count visible on horizontal bars and never cycles between sessions. Blocked sessions take priority over waiting sessions, then ongoing work. Only a processing orb animates. A ring shows progress when the selected session reports an active task list with known totals. Hover for the project, model and activity, or click to open the panel. Enable `notification_privacy` to hide session details in the tooltip and notifications.
 
 Noctalia also supplies the standard placement, position, layer, and open-near-click controls for the panel entry.
 

@@ -1,7 +1,7 @@
 id = "notfinaldev/agentik"
 name = "Agentik"
 version = "0.1.0"
-plugin_api = 24
+plugin_api = 43
 author = "notfinaldev"
 license = "MIT"
 icon = "sparkles"
@@ -138,7 +138,8 @@ default = false
 id = "session-panel"
 entry = "panel.luau"
 width = 640
-height = 720
+height = "content"
+max_height = 720
 placement = "floating"
 position = "center"
 

@@ -12,21 +12,12 @@ if type(orb_config) == "table" then
     FRAME_COUNT = tonumber(orb_config.frame_count) or FRAME_COUNT
     ORBS_READY = orb_config.ready == true
 end
-local function orb_image(props)
-    if ORBS_READY then return ui.image(props) end
-    return ui.glyph({
-        name = "sparkles",
-        size = props.width or 20,
-        color = "primary",
-    })
-end
 local function configured_bool(key, default)
     local value = noctalia.getConfig(key)
     if value == nil then return default end
     return value == true or value == "true"
 end
-local sessions = noctalia.state.get("sessions") or { active = 0, sessions = {} }
-local frame = 0
+local view = {}
 local attention_initialized = false
 local attention_by_session = {} -- id -> attention for sessions currently listed
 local last_attention = {}       -- id -> last attention seen; survives drop-out
@@ -54,90 +45,6 @@ local function state_label(state)
     return noctalia.tr("ui.state_working")
 end
 
-local STATE_HOLD_MS = 2000
-local STATE_FADE_MS = 250
-local STATE_PERIOD_MS = STATE_HOLD_MS + 2 * STATE_FADE_MS
-
-local PROGRESS_TRANSITION_MS = 300
-local PROGRESS_FADE_MS = 200
-local PROGRESS_FRAME_SUBSTEPS = 30
-local progress_from = nil
-local progress_to = nil
-local progress_transition_at = 0
-local progress_fade_in_at = nil
-local progress_fade_out_at = nil
-
-local function active_agents()
-    local agents = {}
-    for _, item in ipairs(sessions.sessions or {}) do
-        if item.exited == nil and item.quiet ~= true then
-            table.insert(agents, {
-                item = item,
-                state = valid_states[item.state] and item.state or "working",
-                number = #agents + 1,
-            })
-        end
-    end
-    if #agents == 0 then table.insert(agents, { state = "working", number = 1 }) end
-    return agents
-end
-
-local function has_done_session()
-    for _, item in ipairs(sessions.sessions or {}) do
-        if item.exited ~= nil then return true end
-    end
-    return false
-end
-
-local function has_animated_session()
-    if configured_bool("reduce_motion", false) then return false end
-    return #(sessions.sessions or {}) > 0
-end
-
-local function quiet_session()
-    for _, item in ipairs(sessions.sessions or {}) do
-        if item.exited == nil and item.quiet == true then return item end
-    end
-    return nil
-end
-
-local function current_agent(agents)
-    local choice_agents = {}
-    for _, agent in ipairs(agents) do
-        local item = agent.item
-        local attention = item and item.attention
-        if item
-            and (attention == "blocked" or attention == "waiting")
-            and type(item.propositions) == "table"
-            and #item.propositions > 0
-        then
-            table.insert(choice_agents, agent)
-        end
-    end
-    if #choice_agents > 0 then agents = choice_agents end
-    if #agents == 1 then return agents[1], 1 end
-
-    local now = noctalia.nowMs()
-    local phase = now % STATE_PERIOD_MS
-    local index = math.floor(now / STATE_PERIOD_MS) % #agents + 1
-    if phase < STATE_HOLD_MS then return agents[index], 1 end
-    if phase < STATE_HOLD_MS + STATE_FADE_MS then
-        return agents[index], 1 - (phase - STATE_HOLD_MS) / STATE_FADE_MS
-    end
-    local next_index = index % #agents + 1
-    return agents[next_index], (phase - STATE_HOLD_MS - STATE_FADE_MS) / STATE_FADE_MS
-end
-
-local function frame_index()
-    if configured_bool("reduce_motion", false) then return 0 end
-    return math.floor(noctalia.nowMs() * FRAME_RATE / 1000) % FRAME_COUNT
-end
-
-local function done_frame_index()
-    if configured_bool("reduce_motion", false) then return 0 end
-    return math.floor(noctalia.nowMs() * FRAME_RATE / 1000) % FRAME_COUNT
-end
-
 local function elapsed(seconds)
     seconds = math.max(0, math.floor(tonumber(seconds) or 0))
     if seconds < 60 then return tostring(seconds) .. "s" end
@@ -145,92 +52,11 @@ local function elapsed(seconds)
     if minutes < 60 then
         return tostring(minutes) .. "m" .. (seconds % 60 > 0 and " " .. tostring(seconds % 60) .. "s" or "")
     end
-    return tostring(math.floor(minutes / 60)) .. "h" .. (minutes % 60 > 0 and " " .. tostring(minutes % 60) .. "m" or "")
-end
-
-local function progress_step(item)
-    local completed = tonumber(item and item.todo_completed)
-    local total = tonumber(item and item.todo_total)
-    if item == nil or item.todo_active ~= true or completed == nil or total == nil or total <= 0 then return nil end
-    return math.max(0, math.min(8, math.floor(completed / total * 8 + 0.5)))
-end
-
-local function progress_text(item)
-    local completed = tonumber(item and item.todo_completed)
-    local total = tonumber(item and item.todo_total)
-    if item == nil or item.todo_active ~= true or completed == nil or total == nil or total <= 0 then return nil end
-    return noctalia.tr("ui.todo_progress", { completed = completed, total = total })
-end
-
-local function clamp(value, low, high)
-    return math.max(low, math.min(high, value))
-end
-
-local function smoothstep(value)
-    value = clamp(value, 0, 1)
-    return value * value * (3 - 2 * value)
-end
-
-local function displayed_progress(now)
-    if progress_from == nil or progress_to == nil then return nil end
-    local elapsed = now - progress_transition_at
-    if elapsed >= PROGRESS_TRANSITION_MS then return progress_to end
-    return progress_from + (progress_to - progress_from) * smoothstep(elapsed / PROGRESS_TRANSITION_MS)
-end
-
-local function sync_progress(requested)
-    local now = noctalia.nowMs()
-    if requested ~= nil then
-        if progress_to == nil or progress_fade_out_at ~= nil then
-            progress_from = requested
-            progress_to = requested
-            progress_transition_at = now
-            progress_fade_in_at = now
-            progress_fade_out_at = nil
-        elseif requested ~= progress_to then
-            progress_from = displayed_progress(now)
-            progress_to = requested
-            progress_transition_at = now
-        end
-    elseif progress_to ~= nil then
-        if progress_fade_out_at == nil then
-            local current = displayed_progress(now)
-            progress_from = current
-            progress_to = current
-            progress_transition_at = now
-            progress_fade_out_at = now
-        elseif now - progress_fade_out_at >= PROGRESS_FADE_MS then
-            progress_from = nil
-            progress_to = nil
-            progress_fade_in_at = nil
-            progress_fade_out_at = nil
-            return nil, 0
-        end
+    local hours = math.floor(minutes / 60)
+    if hours < 24 then
+        return tostring(hours) .. "h" .. (minutes % 60 > 0 and " " .. tostring(minutes % 60) .. "m" or "")
     end
-
-    local opacity
-    if progress_to == nil then
-        opacity = 0
-    elseif progress_fade_out_at ~= nil then
-        opacity = 1 - clamp((now - progress_fade_out_at) / PROGRESS_FADE_MS, 0, 1)
-    else
-        opacity = clamp((now - progress_fade_in_at) / PROGRESS_FADE_MS, 0, 1)
-    end
-    return displayed_progress(now), opacity
-end
-
-local function progress_is_animating()
-    if configured_bool("reduce_motion", false) then return false end
-    if progress_to == nil then return false end
-    local now = noctalia.nowMs()
-    return now - progress_transition_at < PROGRESS_TRANSITION_MS
-        or (progress_fade_in_at ~= nil and now - progress_fade_in_at < PROGRESS_FADE_MS)
-        or (progress_fade_out_at ~= nil and now - progress_fade_out_at < PROGRESS_FADE_MS)
-end
-
-local function progress_path(value)
-    local frame = math.floor(clamp(value, 0, 8) * PROGRESS_FRAME_SUBSTEPS + 0.5)
-    return ORB_DIR .. "/progress-transition-" .. tostring(frame) .. ".svg"
+    return tostring(math.floor(hours / 24)) .. "d" .. (hours % 24 > 0 and " " .. tostring(hours % 24) .. "h" or "")
 end
 
 local function orb_path(state, attention, index)
@@ -245,13 +71,6 @@ local function attention_of(item)
     local attention = item and item.attention
     if attention == "waiting" or attention == "blocked" then return attention end
     return "active"
-end
-
-local function choice_needed(item)
-    return item ~= nil
-        and attention_of(item) ~= "active"
-        and type(item.propositions) == "table"
-        and #item.propositions > 0
 end
 
 local function notify_attention_transitions(value)
@@ -331,121 +150,182 @@ local function notify_attention_transitions(value)
     attention_initialized = true
 end
 
-local function render()
-    local active = tonumber(sessions.active) or 0
-    local show_count = configured_bool("show_count", true)
-    local show_intent = configured_bool("show_intent", true)
-    local compact = barWidget.isVertical()
-    local agents = active > 0 and active_agents() or nil
-    local agent = nil
-    local state_opacity = 1
-    if agents ~= nil then agent, state_opacity = current_agent(agents) end
-    local item = agent and agent.item or nil
-    local choice = choice_needed(item)
-    local state = agent and agent.state or nil
-    local quiet = agents == nil and not has_done_session() and quiet_session() or nil
-    local display_state = state or (quiet and (valid_states[quiet.state] and quiet.state or "working")) or nil
-    local displayed_number = agent and agent.number or active
-    local displayed_progress, progress_opacity = sync_progress(
-        show_intent and progress_step(item or quiet) or nil
-    )
-    local children = {}
-    if agents ~= nil and display_state ~= nil then
-        local attention = configured_bool("show_attention", true) and attention_of(item) or "active"
-        table.insert(children, orb_image({
-            path = orb_path(display_state, attention, frame),
-            width = 20,
-            height = 20,
-            opacity = state_opacity,
-        }))
-    elseif has_done_session() then
-        local path = ORB_DIR .. "/done-20-" .. tostring(done_frame_index()) .. ".svg"
-        table.insert(children, orb_image({ path = path, width = 20, height = 20 }))
-    elseif quiet ~= nil then
-        table.insert(children, orb_image({
-            path = orb_path(display_state, "active", frame),
-            width = 20,
-            height = 20,
-            opacity = 0.55,
-        }))
-    else
-        table.insert(children, ui.glyph({ name = "sparkles", size = 18, color = "secondary" }))
-    end
-    if show_count and not compact then
-        table.insert(children, ui.label({
-            text = tostring(displayed_number),
-            color = active > 0 and "primary" or "secondary",
-            opacity = state_opacity,
-            fontWeight = "bold",
-        }))
-    end
-    if display_state ~= nil and show_intent then
-        if not compact then
-            local state_text = quiet ~= nil
-                and noctalia.tr("ui.idle", { time = elapsed(quiet.idle) })
-                or state_label(display_state)
-            table.insert(children, ui.label({
-                key = "current-state",
-                text = state_text,
-                opacity = state_opacity,
-                maxWidth = 96,
-                maxLines = 1,
-            }))
-        end
-    end
-    if displayed_progress ~= nil then
-        table.insert(children, orb_image({
-            path = progress_path(displayed_progress),
-            width = 20,
-            height = 20,
-            opacity = state_opacity * progress_opacity,
-        }))
-    end
-    if choice then
-        table.insert(children, ui.label({
-            key = "choice-needed",
-            text = noctalia.tr("ui.choice_needed"),
-            color = attention_of(item) == "blocked" and "error" or "secondary",
-            opacity = state_opacity,
-            maxLines = 1,
-        }))
-    end
+local priority = { blocked = 6, waiting = 5, working = 4, paused = 3, done = 2, quiet = 1 }
 
-    local tooltip = noctalia.trp("ui.active_agents", active)
-    local progress = progress_text(item or quiet)
-    if progress ~= nil then tooltip = tooltip .. " · " .. progress end
-    if quiet ~= nil then
-        tooltip = tooltip .. " · " .. noctalia.tr("ui.idle", {
-            time = elapsed(quiet.idle),
-        })
+local function phase_of(item)
+    if item.exited ~= nil or item.state == "done"
+        or item.status == "completed" or item.status == "failed" or item.status == "cancelled" then
+        return "done"
     end
-    if choice then tooltip = tooltip .. " · " .. noctalia.tr("ui.choice_needed") end
-    barWidget.setTooltip(tooltip)
-    local container = compact and ui.column or ui.row
-    barWidget.render(container({
-        gap = compact and 3 or 5,
-        align = "center",
-    }, children))
+    if item.quiet then return "quiet" end
+    local attention = attention_of(item)
+    if attention == "blocked" or item.status == "blocked" then return "blocked" end
+    if attention == "waiting" or item.status == "waiting" or item.state == "listening" then return "waiting" end
+    return item.state == "breathing" and "paused" or "working"
 end
 
-local function set_update_interval()
-    local animated = not configured_bool("reduce_motion", false)
-        and ((tonumber(sessions.active) or 0) > 0 or has_animated_session() or progress_is_animating())
-    noctalia.setUpdateInterval(animated and math.floor(1000 / FRAME_RATE) or 1000)
+-- A pending choice wins a tie, then keep the same session even if the monitor reorders it.
+local function select_session(sessions)
+    local selected, phase, choice
+    local best = 0
+    for _, item in ipairs(sessions) do
+        local candidate = phase_of(item)
+        local prompt = (candidate == "blocked" or candidate == "waiting")
+            and type(item.propositions) == "table" and #item.propositions > 0
+        local rank = priority[candidate] + (prompt and 0.5 or 0)
+        if rank > best or (rank == best and item.id ~= nil and item.id == view.id) then
+            selected, phase, choice, best = item, candidate, prompt, rank
+        end
+    end
+    return selected, phase, choice
+end
+
+local function progress_of(item, phase)
+    if not item or phase == "done" or phase == "quiet" or item.todo_active ~= true then return nil end
+    local completed, total = tonumber(item.todo_completed), tonumber(item.todo_total)
+    if not completed or not total or completed < 0 or completed >= total then return nil end
+    return completed / total, noctalia.tr("ui.todo_progress", { completed = completed, total = total })
+end
+
+local function status_label(phase, choice, show_attention)
+    if show_attention and phase == "blocked" then return noctalia.tr("ui.attention_blocked") end
+    if choice then return noctalia.tr("ui.choice_needed") end
+    if show_attention and phase == "waiting" then return noctalia.tr("ui.attention_waiting") end
+    if phase == "working" then return noctalia.tr("ui.state_working") end
+    if phase == "paused" then return noctalia.tr("ui.state_breathing") end
+    return nil
+end
+
+local function tooltip(active, item, phase, state, status, choice, progress)
+    local text = noctalia.trp("ui.active_agents", active)
+    if not item then return text end
+    if status then text = text .. " · " .. status end
+    if choice and phase == "blocked" and status ~= noctalia.tr("ui.choice_needed") then
+        text = text .. " · " .. noctalia.tr("ui.choice_needed")
+    end
+    if phase == "quiet" then
+        text = text .. " · " .. noctalia.tr("ui.idle", { time = elapsed(item.idle) })
+    elseif phase == "done" then
+        local result = item.status == "failed" and noctalia.tr("ui.status_failed")
+            or item.status == "cancelled" and noctalia.tr("ui.status_cancelled") or noctalia.tr("ui.done")
+        text = text .. " · " .. result
+    end
+    if progress then text = text .. " · " .. progress end
+    if configured_bool("notification_privacy", false) then return text end
+
+    local details = {}
+    if item.project and item.project ~= "" then table.insert(details, item.project) end
+    if item.model and item.model ~= "" then table.insert(details, (item.model:gsub("^[^/]+/", ""))) end
+    if #details > 0 then text = text .. "\n" .. table.concat(details, " · ") end
+    if configured_bool("show_task", true) and phase ~= "quiet" and phase ~= "done" then
+        local activity = item.activity or item.task
+        local intent = state_label(state)
+        if phase == "working" and intent ~= status and intent ~= activity then text = text .. "\n" .. intent end
+        if activity and activity ~= "" and activity ~= status then text = text .. "\n" .. activity end
+    end
+    return text
+end
+
+local TRANSITION_MS = 200
+local PROGRESS_FRAMES = 8 * 30 -- The generated pack has 30 substeps per eighth.
+local function ease(now, start)
+    if not start then return 1 end
+    local t = math.clamp((now - start) / TRANSITION_MS, 0, 1)
+    return t * t * (3 - 2 * t)
+end
+
+local function displayed_progress(now)
+    if not view.from then return view.progress end
+    return view.from + (view.progress - view.from) * ease(now, view.progress_at)
+end
+
+local function render(now)
+    local children = {}
+    if view.state and ORBS_READY then
+        local frame = view.animate and math.floor(now * FRAME_RATE / 1000) % FRAME_COUNT or 0
+        table.insert(children, ui.image({
+            path = orb_path(view.state, view.attention, frame), width = 20, height = 20,
+            opacity = view.quiet and 0.55 or 0.65 + 0.35 * ease(now, view.changed_at),
+        }))
+    else
+        table.insert(children, ui.glyph({ name = "sparkles", size = 18, color = view.state and "primary" or "secondary" }))
+    end
+    if view.count then table.insert(children, view.count) end
+    if view.label then table.insert(children, view.label) end
+    if view.progress and ORBS_READY then
+        local frame = math.floor(displayed_progress(now) * PROGRESS_FRAMES + 0.5)
+        table.insert(children, ui.image({
+            path = ORB_DIR .. "/progress-transition-" .. tostring(frame) .. ".svg",
+            width = 20, height = 20,
+        }))
+    end
+    local container = view.compact and ui.column or ui.row
+    barWidget.render(container({ gap = 4, align = "center" }, children))
+end
+
+-- Session selection, translations and tooltip contents only change on monitor updates.
+local function refresh(sessions)
+    local active = tonumber(sessions.active) or 0
+    local item, phase, choice = select_session(sessions.sessions or {})
+    local state = phase == "done" and "done" or item and (valid_states[item.state] and item.state or "working")
+    local show_attention = configured_bool("show_attention", true)
+    local show_intent = configured_bool("show_intent", true)
+    local status = status_label(phase, choice, show_attention)
+    local progress, progress_text = progress_of(item, phase)
+    barWidget.setTooltip(tooltip(active, item, phase, state, status, choice, progress_text))
+
+    local now = noctalia.nowMs()
+    local next_view = {
+        id = item and item.id,
+        state = state,
+        quiet = phase == "quiet",
+        attention = show_attention and phase or "active",
+        compact = barWidget.isVertical(),
+        progress = show_intent and progress or nil,
+        animate = ORBS_READY and active > 0 and phase == "working" and not configured_bool("reduce_motion", false),
+    }
+    if next_view.animate then
+        if view.state ~= state or not view.animate then
+            next_view.changed_at = now
+        else
+            next_view.changed_at = view.changed_at
+        end
+        if view.id == next_view.id and view.progress and next_view.progress then
+            if view.progress ~= next_view.progress then
+                next_view.from, next_view.progress_at = displayed_progress(now), now
+            elseif view.progress_at and now - view.progress_at < TRANSITION_MS then
+                next_view.from, next_view.progress_at = view.from, view.progress_at
+            end
+        end
+    end
+    if not next_view.compact then
+        if configured_bool("show_count", true) then
+            next_view.count = ui.label({
+                key = "active-count", text = tostring(active), fontWeight = "bold",
+                color = active > 0 and "primary" or "secondary",
+            })
+        end
+        if status and (show_intent or choice) then
+            next_view.label = ui.label({
+                key = "current-state", text = status, maxLines = 1, maxWidth = 96,
+                color = phase == "blocked" and "error" or phase == "waiting" and "secondary" or nil,
+            })
+        end
+    end
+    view = next_view
+    render(now)
+    noctalia.setUpdateInterval(view.animate and math.floor(1000 / FRAME_RATE) or 1000)
 end
 
 function update()
-    if has_animated_session() then frame = frame_index() end
-    render()
-    set_update_interval()
+    if view.animate then render(noctalia.nowMs()) end
 end
 
+local sessions = noctalia.state.get("sessions") or {}
 noctalia.state.watch("sessions", function(value)
-    sessions = value or { active = 0, sessions = {} }
+    sessions = value or {}
     notify_attention_transitions(sessions)
-    if has_animated_session() then frame = frame_index() end
-    render()
-    set_update_interval()
+    refresh(sessions)
 end)
 
 noctalia.state.watch("agentik_orbs", function(value)
@@ -463,13 +343,10 @@ noctalia.state.watch("agentik_orbs", function(value)
     FRAME_RATE = fps
     FRAME_COUNT = frame_count
     ORBS_READY = true
-    frame = frame_index()
-    render()
-    set_update_interval()
+    refresh(sessions)
 end)
 
-render()
-set_update_interval()
+refresh(sessions)
 notify_attention_transitions(sessions)
 
 function onClick()

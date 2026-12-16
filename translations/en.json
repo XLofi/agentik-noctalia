@@ -5,8 +5,8 @@
       "label": "Enable coding session chat"
     },
     "display_label": {
-      "description": "What to show as the primary label for each session in the panel: the project directory, the agent-chosen session name, or the active model (name only, without the provider).",
-      "label": "Primary label",
+      "description": "Identify each task by project, agent name or model name. Used as the title when no task or activity is available.",
+      "label": "Session label",
       "option_agent": "Agent name",
       "option_model": "Model name",
       "option_project": "Project"
@@ -40,23 +40,23 @@
       "label": "Reduce motion"
     },
     "show_attention": {
-      "description": "Show the active, waiting, or blocked state beside each session in the panel.",
+      "description": "Show running, waiting and blocked labels in the session list.",
       "label": "Show attention state"
     },
     "show_count": {
-      "description": "Show the ordinal number of the active agent currently displayed by this bar widget.",
-      "label": "Show displayed-agent number"
+      "description": "Show the total number of active agents in the horizontal bar.",
+      "label": "Show active agent count"
     },
     "show_intent": {
       "description": "Show the state inferred from active OMP agents' current tool intents in the bar.",
       "label": "Show intent state"
     },
     "show_task": {
-      "description": "Show the current OMP todo item for each session in the panel.",
+      "description": "Show the current OMP task and reported task progress.",
       "label": "Show current task"
     },
     "sort_mode": {
-      "description": "Order panel sessions by running time or attention-first (blocked, then waiting).",
+      "description": "Requests appear first. Order them by running time or put blocked sessions before waiting ones.",
       "label": "Sort order",
       "option_attention": "Attention first",
       "option_duration": "Running time"
@@ -78,7 +78,6 @@
     },
     "chat_assistant": "Assistant",
     "chat_cancel": "Cancel",
-    "chat_close": "Close chat",
     "chat_code": "Code",
     "chat_collapse_output": "Collapse output",
     "chat_copy_code": "Copy code",
@@ -108,7 +107,7 @@
     "chat_no_sessions": "No OMP sessions found",
     "chat_open": "Chat",
     "chat_open_terminal": "Open in terminal",
-    "chat_picker_help": "Continue a finished OMP session, safely fork one that is active elsewhere, or choose an installed harness and model for a new project session.",
+    "chat_picker_help": "Choose a harness, model and project, or continue a recent session. Active sessions fork on send.",
     "chat_placeholder": "Message this coding session...",
     "chat_project_placeholder": "Project directory",
     "chat_ready": "Ready to continue",
@@ -120,7 +119,6 @@
     "chat_switch": "Switch session",
     "chat_terminal_active": "Terminal owns this session. Conversation refreshes here; exit the terminal before replying in this panel.",
     "chat_thinking": "Coding session running...",
-    "chat_title": "Coding session",
     "chat_unavailable": "Not safely resumable",
     "chat_you": "You",
     "choice_needed": "Choice needed",
@@ -143,7 +141,17 @@
     "no_attention_sessions": "No sessions need attention",
     "no_sessions": "No active agents",
     "open_project": "Open project directory",
-    "session_timeline": "started {started} ago · last activity {activity} ago",
+    "choice_help": "Copy a reply, then paste it in the terminal.",
+    "close": "Close",
+    "hide_details": "Hide session details",
+    "in_progress": "In progress",
+    "last_activity": "Last activity {time} ago",
+    "recent": "Recent",
+    "respond": "Respond",
+    "respond_help": "Open chat to reply. Active sessions fork on send.",
+    "settings": "Settings",
+    "show_details": "Show session details",
+    "started_ago": "Started {time} ago",
     "sessions": "Sessions",
     "state_breathing": "Pausing",
     "state_composing": "Creating",

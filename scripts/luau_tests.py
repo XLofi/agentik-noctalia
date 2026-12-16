@@ -123,6 +123,7 @@ ui = {
     column = function(props, children) return node("column", props, children) end,
     ["label"] = function(props) return node("label", props) end,
     image = function(props) return node("image", props) end,
+    progress = function(props) return node("progress", props) end,
     scroll = function(props, children) return node("scroll", props, children) end,
     glyph = function(props) return node("glyph", props) end,
     button = function(props) return node("button", props) end,
@@ -368,65 +369,47 @@ assert_equals(T.tooltips.widget, "0 active agents", "plural tooltip")
         "widget-mixed-states",
         "widget.luau",
         """
-T.state.sessions = { active = 3, sessions = {
-    { id = "a", attention = "active", state = "working" },
-    { id = "b", attention = "active", state = "searching" },
-    { id = "c", attention = "active", state = "working" },
-} }
-T.nowMs = 0
-T.watch.sessions(T.state.sessions)
-local initial = T.labelTexts(T.trees.widget)
-assert_equals(#initial, 2, "only the count and one state label render")
-assert_equals(initial[1], "1", "first active agent uses ordinal one")
-assert_equals(initial[2], "Working", "first state renders")
-T.nowMs = 2125
+local work = { id = "a", state = "working", model = "provider/model-a", activity = "Checking build" }
+local search = { id = "b", state = "searching", model = "provider/model-b" }
+local waiting = { id = "c", state = "listening", attention = "waiting", propositions = { { label = "Continue" } } }
+local blocked = { id = "d", state = "solving", attention = "blocked", model = "provider/model-d" }
+T.watch.sessions({ active = 2, sessions = { work, search } })
+assert_equals(table.concat(T.labelTexts(T.trees.widget), "|"), "2|Working", "the count is not an ordinal")
+T.nowMs = 2750
 update()
-assert_equals(T.trees.widget.children[3].props.opacity, 0.5, "outgoing state fades")
-T.nowMs = 2250
+assert_true(T.imagePaths(T.trees.widget)[1]:find("/working-20-22.svg", 1, true) ~= nil,
+    "processing animates without cycling to the second session")
+T.watch.sessions({ active = 2, sessions = { search, work } })
+assert_true(T.tooltips.widget:find("model-a", 1, true) ~= nil, "reordering equal priorities keeps the current session")
+assert_true(T.tooltips.widget:find("Checking build", 1, true) ~= nil, "the tooltip carries activity details")
+T.watch.sessions({ active = 4, sessions = { work, waiting, blocked, search } })
+assert_equals(table.concat(T.labelTexts(T.trees.widget), "|"), "4|Blocked", "blocked overrides even a waiting choice")
+assert_true(T.tooltips.widget:find("model-d", 1, true) ~= nil, "tooltip follows the blocked session")
+T.nowMs = 9750
 update()
-local switched = T.labelTexts(T.trees.widget)
-assert_equals(#switched, 2, "only one state label remains during transition")
-assert_equals(switched[1], "2", "second active agent uses ordinal two")
-assert_equals(switched[2], "Searching", "next state replaces the faded-out state")
-assert_equals(T.trees.widget.children[3].props.opacity, 0, "next state starts transparent")
-T.nowMs = 2375
-update()
-assert_equals(T.trees.widget.children[3].props.opacity, 0.5, "incoming state fades in")
-T.nowMs = 4750
-update()
-local third = T.labelTexts(T.trees.widget)
-assert_equals(third[1], "3", "third active agent retains its distinct ordinal")
-assert_equals(third[2], "Working", "agents with the same state still rotate separately")
+assert_true(T.imagePaths(T.trees.widget)[1]:find("/solving-blocked-20-0.svg", 1, true) ~= nil,
+    "attention keeps its static orb while other sessions work")
+T.watch.sessions({ active = 2, sessions = { work, waiting } })
+assert_equals(table.concat(T.labelTexts(T.trees.widget), "|"), "2|Choice needed", "a pending choice takes priority over work")
+assert_true(T.tooltips.widget:find("Choice needed", 1, true) ~= nil, "tooltip includes the choice prompt")
+assert_equals(#T.runAsyncCalls, 0, "bar prompt does not copy or inject a response")
+T.watch.sessions({ active = 1, sessions = { work } })
+assert_equals(table.concat(T.labelTexts(T.trees.widget), "|"), "1|Working", "stopped sessions leave the total immediately")
 """,
     ),
     (
-        "widget-agent-stops",
+        "widget-tooltip-privacy",
         "widget.luau",
         """
-local pair = { active = 2, sessions = {
-    { id = "a", attention = "active", state = "working" },
-    { id = "b", attention = "active", state = "searching" },
-} }
-T.nowMs = 2250
-T.state.sessions = pair
-T.watch.sessions(pair)
-local before_stop = T.labelTexts(T.trees.widget)
-assert_equals(before_stop[1], "2", "second agent is displayed before stop")
-assert_equals(before_stop[2], "Searching", "second state is displayed before stop")
-local remaining = { active = 1, sessions = {
-    { id = "a", attention = "active", state = "working" },
-} }
-T.state.sessions = remaining
-T.watch.sessions(remaining)
-local after_stop = T.labelTexts(T.trees.widget)
-assert_equals(after_stop[1], "1", "remaining agent is renumbered immediately")
-assert_equals(after_stop[2], "Working", "remaining agent state replaces stopped agent")
-assert_equals(T.trees.widget.children[3].props.opacity, 1, "remaining agent is fully visible")
-T.nowMs = 10000
-update()
-local stable = T.labelTexts(T.trees.widget)
-assert_equals(stable[1], "1", "one remaining agent never cycles away")
-assert_equals(stable[2], "Working", "one remaining state stays stable")
+local item = { id = "a", state = "working", project = "hidden-project", activity = "hidden-activity",
+    task = "hidden-task", model = "provider/hidden-model" }
+T.config.show_task = false
+T.watch.sessions({ active = 1, sessions = { item } })
+assert_true(not T.tooltips.widget:find("hidden-activity", 1, true), "hidden task context does not leak through activity")
+T.config.show_task = true
+T.config.notification_privacy = true
+T.watch.sessions({ active = 1, sessions = { item } })
+assert_true(not T.tooltips.widget:find("hidden-", 1, true), "privacy hides project, model, task and activity")
 """,
     ),
     (
@@ -436,107 +419,48 @@ assert_equals(stable[2], "Working", "one remaining state stays stable")
 local quiet = { active = 0, sessions = {
     { id = "q", attention = "active", state = "working", quiet = true, idle = 31 },
 } }
-T.state.sessions = quiet
 T.watch.sessions(quiet)
-local texts = T.labelTexts(T.trees.widget)
-assert_equals(#texts, 2, "quiet session renders a distinct idle hint")
-assert_equals(texts[1], "0", "quiet session is excluded from active count")
-assert_equals(texts[2], "idle 31s", "quiet session reports its idle duration")
-assert_true(T.trees.widget.children[1].props.path:find("/working-20-0.svg", 1, true) ~= nil,
-    "quiet session starts on its current animation frame")
-assert_equals(T.updateIntervalMs, 33, "quiet session follows the generated pack cadence")
+assert_equals(table.concat(T.labelTexts(T.trees.widget)), "0", "idle duration does not resize the bar")
+assert_true(T.tooltips.widget:find("idle 31s", 1, true) ~= nil, "idle duration is available on hover")
+assert_equals(T.updateIntervalMs, 1000, "quiet session stops frame-rate updates")
 T.nowMs = 750
 update()
-assert_true(T.trees.widget.children[1].props.path:find("/working-20-22.svg", 1, true) ~= nil,
-    "quiet session orb advances")
-quiet.sessions[1].idle = 3661
+assert_true(T.imagePaths(T.trees.widget)[1]:find("/working-20-0.svg", 1, true) ~= nil, "quiet orb stays still")
+quiet.sessions[1].idle = 2701930
 T.watch.sessions(quiet)
-texts = T.labelTexts(T.trees.widget)
-assert_equals(texts[2], "idle 1h 1m", "idle duration promotes minutes into hours")
+assert_true(T.tooltips.widget:find("idle 31d 6h", 1, true) ~= nil, "long idle time uses days and hours")
 """,
     ),
     (
         "widget-attention-progress",
         "widget.luau",
         """
-T.nowMs = 0
-T.state.sessions = { active = 1, sessions = {
-    { id = "a", attention = "blocked", state = "working", todo_completed = 3, todo_total = 7, todo_active = true },
-} }
-T.watch.sessions(T.state.sessions)
-assert_true(T.trees.widget.children[1].props.path:find("/working-blocked-20-0.svg", 1, true) ~= nil,
+local item = { id = "a", attention = "blocked", state = "working", todo_completed = 3, todo_total = 7, todo_active = true }
+local snapshot = { active = 1, sessions = { item } }
+T.watch.sessions(snapshot)
+assert_true(T.imagePaths(T.trees.widget)[1]:find("/working-blocked-20-0.svg", 1, true) ~= nil,
     "blocked agent uses the urgency-ring orb")
-assert_true(T.trees.widget.children[4].props.path:find("/progress-transition-90.svg", 1, true) ~= nil,
-    "progress ring starts at its determinate step")
-assert_equals(T.trees.widget.children[4].props.width, 20, "progress ring matches the orb size")
-assert_equals(T.trees.widget.children[4].props.opacity, 0, "progress ring fades in when spawned")
-assert_equals(T.tooltips.widget, "1 active agent · 3 of 7 tasks complete", "progress tooltip")
-T.nowMs = 100
-update()
-assert_true(T.trees.widget.children[4].props.opacity > 0 and T.trees.widget.children[4].props.opacity < 1,
-    "progress ring fades in over time")
+assert_true(T.imagePaths(T.trees.widget)[2]:find("/progress-transition-103.svg", 1, true) ~= nil,
+    "progress ring shows three sevenths without rounding to whole eighths")
+assert_true(T.tooltips.widget:find("3 of 7 tasks complete", 1, true) ~= nil, "progress tooltip has exact counts")
+assert_equals(T.updateIntervalMs, 1000, "static progress does not wake the animation timer")
+item.attention = "active"
+T.watch.sessions(snapshot)
 T.nowMs = 500
+item.todo_completed = 4
+T.watch.sessions(snapshot)
+T.nowMs = 600
 update()
-assert_true(T.trees.widget.children[1].props.path:find("/working-blocked-20-15.svg", 1, true) ~= nil,
-    "urgency ring animates with the state orb")
-T.nowMs = 500
-T.state.sessions = { active = 1, sessions = {
-    { id = "a", attention = "blocked", state = "working", todo_completed = 4, todo_total = 7, todo_active = true },
-} }
-T.watch.sessions(T.state.sessions)
-assert_true(T.trees.widget.children[4].props.path:find("/progress-transition-90.svg", 1, true) ~= nil,
-    "progress transition starts from the previous step")
-T.nowMs = 650
-update()
-assert_true(T.trees.widget.children[4].props.path:find("/progress-transition-120.svg", 1, true) ~= nil,
-    "progress transitions through intermediate frames")
-T.nowMs = 1000
-T.state.sessions = { active = 1, sessions = {
-    { id = "a", attention = "blocked", state = "working", todo_completed = 7, todo_total = 7, todo_active = false },
-} }
-T.watch.sessions(T.state.sessions)
-T.nowMs = 1100
-update()
-assert_true(T.trees.widget.children[4].props.opacity > 0 and T.trees.widget.children[4].props.opacity < 1,
-    "completed progress ring fades out")
-T.nowMs = 1200
-update()
-assert_equals(#T.imagePaths(T.trees.widget), 1, "completed progress ring disappears after fading out")
-""",
-    ),
-    (
-        "widget-choice-prompt",
-        "widget.luau",
-        """
-T.nowMs = 0
-T.state.sessions = { active = 2, sessions = {
-    { id = "ordinary", attention = "active", state = "working" },
-    { id = "choice", attention = "waiting", state = "listening", propositions = {
-        { value = "1", label = "Continue" },
-        { value = "2", label = "Stop" },
-    } },
-} }
-T.watch.sessions(T.state.sessions)
-local texts = T.labelTexts(T.trees.widget)
-assert_equals(texts[1], "2", "choice session keeps its original ordinal")
-assert_equals(texts[2], "Awaiting input", "choice session takes bar priority")
-assert_equals(texts[3], "Choice needed", "choice prompt is visible in the bar")
-assert_true(T.trees.widget.children[1].props.path:find("/listening-waiting-20-0.svg", 1, true) ~= nil,
-    "choice prompt retains the waiting urgency ring")
-assert_equals(T.tooltips.widget, "2 active agents · Choice needed", "choice prompt is in tooltip")
-assert_equals(#T.runAsyncCalls, 0, "bar prompt does not copy or inject a response")
-""",
-    ),
-    (
-        "widget-no-active-todo-progress",
-        "widget.luau",
-        """
-T.state.sessions = { active = 1, sessions = {
-    { id = "a", attention = "active", state = "working", todo_completed = 7, todo_total = 7, todo_active = false },
-} }
-T.watch.sessions(T.state.sessions)
-assert_equals(#T.imagePaths(T.trees.widget), 1, "completed todo does not retain a progress ring")
-assert_equals(T.tooltips.widget, "1 active agent", "completed todo does not retain progress text")
+assert_true(T.imagePaths(T.trees.widget)[2]:find("/progress-transition-120.svg", 1, true) ~= nil,
+    "working progress eases between real changes")
+item.todo_active = false
+T.watch.sessions(snapshot)
+assert_equals(#T.imagePaths(T.trees.widget), 1, "inactive task list leaves no stale progress ring")
+assert_true(not T.tooltips.widget:find("tasks complete", 1, true), "tooltip drops inactive progress")
+item.todo_active = true
+item.todo_total = nil
+T.watch.sessions(snapshot)
+assert_equals(#T.imagePaths(T.trees.widget), 1, "unknown totals do not show fake progress")
 """,
     ),
     (
@@ -546,11 +470,13 @@ assert_equals(T.tooltips.widget, "1 active agent", "completed todo does not reta
 T.vertical = true
 T.nowMs = 0
 T.state.sessions = { active = 1, sessions = {
-    { id = "a", attention = "waiting", state = "working", todo_completed = 4, todo_total = 8, todo_active = true },
+    { id = "a", attention = "waiting", state = "working", todo_completed = 4, todo_total = 8, todo_active = true,
+      propositions = { { label = "Continue" } } },
 } }
 T.watch.sessions(T.state.sessions)
 assert_equals(T.trees.widget.kind, "column", "vertical bar uses compact column layout")
-assert_equals(#T.labelTexts(T.trees.widget), 0, "compact layout hides ordinal and state text")
+assert_equals(#T.labelTexts(T.trees.widget), 0, "choice and count stay in the tooltip on vertical bars")
+assert_true(T.tooltips.widget:find("Choice needed", 1, true) ~= nil, "compact layout retains choice details")
 assert_equals(#T.trees.widget.children, 2, "compact layout retains orb and progress")
 assert_true(T.trees.widget.children[2].props.path:find("/progress-transition-120.svg", 1, true) ~= nil,
     "compact layout retains progress ring")
@@ -566,14 +492,11 @@ T.state.sessions = { active = 0, sessions = {
 } }
 T.watch.sessions(T.state.sessions)
 assert_equals(T.trees.widget.children[1].kind, "image", "done session replaces the sparkles glyph")
-assert_true(T.trees.widget.children[1].props.path:find("/done-20-15.svg", 1, true) ~= nil,
-    "done session uses the animated completion orb")
 assert_equals(T.labelTexts(T.trees.widget)[1], "0", "done session remains outside the active count")
-assert_equals(T.updateIntervalMs, 33, "done orb follows the generated pack cadence")
+assert_equals(T.updateIntervalMs, 1000, "done orb does not request frame-rate updates")
 T.nowMs = 750
 update()
-assert_true(T.trees.widget.children[1].props.path:find("/done-20-22.svg", 1, true) ~= nil,
-    "done orb advances")
+assert_true(T.imagePaths(T.trees.widget)[1]:find("/done-20-0.svg", 1, true) ~= nil, "done orb stays still")
 """,
     ),
     (
@@ -593,6 +516,73 @@ T.nowMs = 750
 update()
 assert_true(T.trees.widget.children[1].props.path:find("/working-20-0.svg", 1, true) ~= nil,
     "reduced motion keeps the static orb frame")
+local item = T.state.sessions.sessions[1]
+item.todo_active, item.todo_completed, item.todo_total = true, 1, 4
+T.watch.sessions(T.state.sessions)
+item.todo_completed = 3
+T.watch.sessions(T.state.sessions)
+assert_true(T.imagePaths(T.trees.widget)[2]:find("/progress-transition-180.svg", 1, true) ~= nil,
+    "reduced motion jumps directly to the new progress value")
+""",
+    ),
+    (
+        "panel-session-priorities",
+        "panel.luau",
+        """
+T.config.sort_mode = "attention"
+T.state.sessions = { active = 3, sessions = {
+    { id = "done", project = "web", state = "done", exited = 3600, task = "Shipped", attention = "waiting" },
+    { id = "run", project = "web", task = "Deploy", duration = 183600, todo_completed = 2, todo_total = 5 },
+    { id = "wait", project = "web", task = "Pick a name", attention = "waiting", todo_completed = 0, todo_total = 0 },
+    { id = "block", project = "api", task = "Approve access", attention = "blocked", todo_completed = 5, todo_total = 2 },
+} }
+onOpen()
+T.watch.sessions(T.state.sessions)
+local joined = table.concat(T.labelTexts(T.trees.panel), "|")
+assert_true(joined:find("Approve access.*Pick a name.*Deploy.*Shipped") ~= nil,
+    "a shared project cannot pull finished or running rows ahead of requests")
+assert_true(joined:find("2d 3h", 1, true) ~= nil, "multi-day work is not reported as a long hour count")
+local progress = T.nodesOfKind(T.trees.panel, "progress")
+assert_equals(#progress, 1, "missing, empty and out-of-range snapshots do not invent progress")
+assert_equals(progress[1].props.progress, 0.4, "progress follows reported completed and total counts")
+assert_equals(#T.buttonsWithText(T.trees.panel, "Respond"), 2, "stale waiting state on exit cannot invite replies")
+T.buttonsWithText(T.trees.panel, "Attention · 2")[1].props.onClick()
+joined = table.concat(T.labelTexts(T.trees.panel), "|")
+assert_true(not joined:find("Shipped") and not joined:find("Deploy"), "only pending requests remain")
+assert_equals(T.flags.panelNeedsFrameTick, false, "hidden working rows stop animating")
+T.jsonValue = { ok = true, selected = true, mode = "fork", messages = {}, title = "Approve access" }
+T.buttonsWithText(T.trees.panel, "Respond")[1].props.onClick()
+assert_true(T.commandEquals(T.runAsyncCalls[1], {"python3", "/plugin/chat_bridge.py", "select-id", "626c6f636b"}),
+    "Respond opens the requested journal without sending input")
+assert_true(T.labelsWithText(T.trees.panel, "Fork snapshot on send")[1] ~= nil, "a pending fork is explicit")
+T.buttonsWithText(T.trees.panel, "New session")[1].props.onClick()
+assert_true(T.commandEquals(T.runAsyncCalls[2], {"python3", "/plugin/chat_bridge.py", "load"}),
+    "New session loads the catalog without resetting the current conversation")
+assert_true(T.buttonsWithText(T.trees.panel, "Start")[1] ~= nil, "new session shows the project picker even with an existing chat")
+""",
+    ),
+    (
+        "desktop-session-options",
+        "desktop_widget.luau",
+        """
+T.config.reduce_motion = true
+T.config.chat_enabled = false
+T.config.high_contrast = true
+T.config.show_task = false
+T.config.display_label = "model"
+T.watch.sessions({ active = 2, sessions = {
+    { id = "a", project = "backend", task = "Hidden", model = "provider/model-a", duration = 86400 },
+    { id = "b", project = "backend", task = "Private", model = "provider/model-b", duration = 60 },
+} })
+local joined = table.concat(T.labelTexts(T.trees.desktop), "|")
+assert_true(not joined:find("Hidden") and not joined:find("Private"), "task privacy survives grouping")
+assert_true(joined:find("model-a", 1, true) and joined:find("model-b", 1, true) and not joined:find("provider"),
+    "grouped rows respect the model label setting")
+assert_true(not joined:find("backend"), "shared project name is only in the project control")
+assert_equals(T.flags.desktopNeedsFrameTick, false, "reduced motion disables active orb animation")
+assert_equals(#T.buttonsWithText(T.trees.desktop, "New session"), 0, "chat controls honor chat_enabled")
+T.buttonsWithText(T.trees.desktop, "backend · 2")[1].props.onClick()
+assert_true(not table.concat(T.labelTexts(T.trees.desktop), "|"):find("model-", 1, true), "project groups can collapse")
 """,
     ),
     (
@@ -622,17 +612,17 @@ local joined = table.concat(texts, "|")
 assert_true(joined:find("proj-a", 1, true) ~= nil and joined:find("proj-b", 1, true) ~= nil, "both projects listed")
 assert_true(joined:find("Blocked") ~= nil and joined:find("Running") ~= nil, "lifecycle labels translated")
 assert_true(joined:find("task a") ~= nil, "task shown")
-assert_true(joined:find("started 1m ago · last activity 5s ago", 1, true) ~= nil, "timeline shown")
-local styled_rows = 0
-local blocked_tint = false
-for _, row in ipairs(T.nodesOfKind(T.trees.panel, "row")) do
-    if row.props.radius == 10 and row.props.paddingH == 8 then
-        styled_rows = styled_rows + 1
-        if row.props.fill == "error/0.10" then blocked_tint = true end
-    end
+assert_true(joined:find("1m", 1, true) ~= nil and joined:find("started", 1, true) == nil,
+    "summary displays a single duration rather than a duplicate timeline")
+assert_true(#T.buttonsWithText(T.trees.panel, "Respond") == 1, "blocked session offers a reply")
+local details = nil
+for _, button in ipairs(T.nodesOfKind(T.trees.panel, "button")) do
+    assert_true(button.props.glyph ~= "folder-open", "secondary actions stay hidden until selection")
+    if button.props.tooltip == "Show session details" and not details then details = button end
 end
-assert_equals(styled_rows, 2, "session rows use the polished card treatment")
-assert_true(blocked_tint, "blocked session uses an attention tint")
+details.props.onClick()
+assert_true(table.concat(T.labelTexts(T.trees.panel), "|"):find("Last activity 5s ago", 1, true) ~= nil,
+    "selection reveals last activity")
 local folder = nil
 for _, button in ipairs(T.nodesOfKind(T.trees.panel, "button")) do
     if button.props.glyph == "folder-open" and button.props.enabled == true then folder = button end
@@ -642,9 +632,6 @@ folder.props.onClick()
 assert_true(T.commandEquals(T.runAsyncCalls[#T.runAsyncCalls],
     {"xdg-open", "/work/$(touch /tmp/agentik_poc)"}),
     "project path is passed as one argv value without shell evaluation")
-local header = T.trees.panel.children[1]
-assert_equals(header.props.fill, "surface_variant/0.30", "header uses a compact surface")
-assert_equals(header.props.radius, 12, "header has a compact rounded treatment")
 """,
     ),
     (
@@ -656,6 +643,9 @@ T.state.sessions = { active = 1, sessions = {
 } }
 onOpen()
 T.watch.sessions(T.state.sessions)
+for _, button in ipairs(T.nodesOfKind(T.trees.panel, "button")) do
+    if button.props.tooltip == "Show session details" then button.props.onClick() end
+end
 local chat_buttons = {}
 for _, button in ipairs(T.nodesOfKind(T.trees.panel, "button")) do
     if button.props.glyph == "message-circle" then table.insert(chat_buttons, button) end
@@ -667,7 +657,6 @@ T.jsonValue = { ok = true, selected = true, title = "Project session", cwd = "/w
 chat_buttons[2].props.onClick()
 assert_equals(T.flags.panelNeedsFrameTick, false,
     "idle terminal chat avoids continuous full-panel renders")
-local renders_before_frame = T.panelRenderCount
 
 local sessions_button = nil
 for _, button in ipairs(T.nodesOfKind(T.trees.panel, "button")) do
@@ -678,7 +667,7 @@ sessions_button.props.onClick()
 T.nowMs = 750
 onFrameTick(50)
 local paths = table.concat(T.imagePaths(T.trees.panel), "|")
-assert_true(paths:find("/working-64-22.svg", 1, true) ~= nil,
+assert_true(paths:find("/working-20-22.svg", 1, true) ~= nil,
     "session panel orb remains smooth at its capped redraw cadence")
 """,
     ),
@@ -695,11 +684,11 @@ local joined = table.concat(T.labelTexts(T.trees.panel), "|")
 assert_true(joined:find("proj-q", 1, true) ~= nil, "quiet session remains visible")
 assert_true(joined:find("idle 31s", 1, true) ~= nil, "quiet session shows idle grace")
 local paths = table.concat(T.imagePaths(T.trees.panel), "|")
-assert_true(paths:find("/working-20-0.svg", 1, true) ~= nil, "quiet panel row starts animated")
+assert_true(paths:find("/working-20-0.svg", 1, true) ~= nil, "quiet panel row uses a static orb")
 T.nowMs = 750
 onFrameTick(100)
 paths = table.concat(T.imagePaths(T.trees.panel), "|")
-assert_true(paths:find("/working-20-22.svg", 1, true) ~= nil, "quiet panel row advances")
+assert_true(paths:find("/working-20-0.svg", 1, true) ~= nil, "quiet panel row stays still")
 T.state.sessions.sessions[1].idle = 3661
 T.watch.sessions(T.state.sessions)
 joined = table.concat(T.labelTexts(T.trees.panel), "|")
@@ -718,17 +707,12 @@ onOpen()
 T.watch.sessions(T.state.sessions)
 local joined = table.concat(T.labelTexts(T.trees.panel), "|")
 assert_true(joined:find("Completed", 1, true) ~= nil and joined:find("exited 5m ago", 1, true) ~= nil,
-    "completed status and exit age shown")
-local paths = table.concat(T.imagePaths(T.trees.panel), "|")
-assert_true(paths:find("/done-20-15.svg", 1, true) ~= nil, "done row orb animates")
-assert_true(paths:find("/done-64-15.svg", 1, true) ~= nil,
-    "done header uses the matching animated 64px orb")
+    "finished session reports lifecycle and exit age")
+assert_equals(T.flags.panelNeedsFrameTick, false, "finished sessions stop frame ticks")
 T.nowMs = 750
 onFrameTick(100)
-paths = table.concat(T.imagePaths(T.trees.panel), "|")
-assert_true(paths:find("/done-20-22.svg", 1, true) ~= nil
-    and paths:find("/done-64-22.svg", 1, true) ~= nil,
-    "finished panel orbs advance together")
+local paths = table.concat(T.imagePaths(T.trees.panel), "|")
+assert_true(paths:find("/done-20-0.svg", 1, true) ~= nil, "finished orb remains static")
 """,
     ),
     (
@@ -1090,13 +1074,7 @@ assert_true(T.labelsWithText(T.trees.panel, "sh")[1] == nil,
     "fenced code language is not rendered as source")
 assert_true(T.labelsWithText(T.trees.panel, "plain line")[1] ~= nil,
     "plain paragraph renders as text")
-local message_cards = 0
-for _, column in ipairs(T.nodesOfKind(T.trees.panel, "column")) do
-    if column.props.radius == 10 and column.props.fill == "surface_variant/0.24" then
-        message_cards = message_cards + 1
-    end
-end
-assert_equals(message_cards, 1, "assistant response uses a distinct transcript card")
+assert_equals(#T.labelsWithText(T.trees.panel, "Assistant"), 1, "assistant response is attributed once")
 local context_labels = T.labelsWithText(T.trees.panel, "omp · m")
 assert_equals(#context_labels, 1, "only the command bar retains harness context")
 local function contains_label(node, text)
@@ -1205,13 +1183,13 @@ local joined = table.concat(T.labelTexts(T.trees.desktop), "|")
 assert_true(joined:find("0 active agents", 1, true) ~= nil, "quiet session leaves active count at zero")
 assert_true(joined:find("proj-q", 1, true) ~= nil and joined:find("idle 31s", 1, true) ~= nil,
     "desktop retains quiet session with idle status")
-assert_true(T.flags.desktopNeedsFrameTick == true, "quiet desktop orb requests frame ticks")
+assert_true(T.flags.desktopNeedsFrameTick == false, "quiet desktop does not request frame ticks")
 local paths = table.concat(T.imagePaths(T.trees.desktop), "|")
-assert_true(paths:find("/working-20-0.svg", 1, true) ~= nil, "quiet desktop orb starts animated")
+assert_true(paths:find("/working-20-0.svg", 1, true) ~= nil, "quiet desktop uses a static orb")
 T.nowMs = 750
 onFrameTick(16)
 paths = table.concat(T.imagePaths(T.trees.desktop), "|")
-assert_true(paths:find("/working-20-22.svg", 1, true) ~= nil, "quiet desktop orb advances")
+assert_true(paths:find("/working-20-0.svg", 1, true) ~= nil, "quiet desktop orb stays still")
 T.state.sessions.sessions[1].idle = 3661
 T.watch.sessions(T.state.sessions)
 joined = table.concat(T.labelTexts(T.trees.desktop), "|")
@@ -1228,14 +1206,13 @@ T.state.sessions = { active = 0, sessions = {
 } }
 T.watch.sessions(T.state.sessions)
 local joined = table.concat(T.labelTexts(T.trees.desktop), "|")
-assert_true(joined:find("Completed", 1, true) ~= nil, "desktop shows completed status")
-assert_true(T.flags.desktopNeedsFrameTick == true, "finished orb requests frame ticks")
-local paths = table.concat(T.imagePaths(T.trees.desktop), "|")
-assert_true(paths:find("/done-20-15.svg", 1, true) ~= nil, "desktop uses the animated done orb")
+assert_true(joined:find("Completed", 1, true) ~= nil and joined:find("exited 5m ago", 1, true) ~= nil,
+    "finished session reports lifecycle and exit age")
+assert_equals(T.flags.desktopNeedsFrameTick, false, "finished sessions stop frame ticks")
 T.nowMs = 750
-onFrameTick(16)
-paths = table.concat(T.imagePaths(T.trees.desktop), "|")
-assert_true(paths:find("/done-20-22.svg", 1, true) ~= nil, "desktop done orb advances")
+onFrameTick(100)
+local paths = table.concat(T.imagePaths(T.trees.desktop), "|")
+assert_true(paths:find("/done-20-0.svg", 1, true) ~= nil, "finished orb remains static")
 """,
     ),
     (
@@ -1558,7 +1535,7 @@ T.state.sessions = { active = 1, sessions = {
 onOpen()
 T.watch.sessions(T.state.sessions)
 local paths = table.concat(T.imagePaths(T.trees.panel), "|")
-assert_true(paths:find("/cache/agentik/orbs/working-64-45.svg", 1, true) ~= nil,
+assert_true(paths:find("/cache/agentik/orbs/working-20-45.svg", 1, true) ~= nil,
     "generated cache pack drives the panel at 60 FPS")
 """,
     ),
@@ -1588,6 +1565,12 @@ def build_case(
     orb_state: str,
 ) -> str:
     script_source = (ROOT / script).read_text(encoding="utf-8")
+    if script in {"desktop_widget.luau", "panel.luau"}:
+        module = (ROOT / "session_ui.luau").read_text(encoding="utf-8")
+        script_source = (
+            'local function require(path)\nassert(path == "./session_ui.luau")\n'
+            + module + "\nend\n" + script_source
+        )
     return (
         STUBS.replace("@@TRANSLATIONS@@", translations)
         .replace("@@DEFAULTS@@", defaults)
