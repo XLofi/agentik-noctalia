@@ -1,12 +1,13 @@
 -- The panel and desktop widget have separate VMs, so each keeps its own selection.
+local Orb = require("./orb.luau")
 local M = {}
 local sections = {}
 local collapsed = {}
 local expanded_id
 local attention_count = 0
 local item_count = 0
-local attention_only = false
-local visible_motion = false
+local queues = {}
+local snapshot, sort_mode, selected_target
 
 function M.configured_bool(key, default)
     local value = noctalia.getConfig(key)
@@ -15,9 +16,9 @@ function M.configured_bool(key, default)
 end
 
 local function secondary_text()
-    return M.configured_bool("high_contrast", false) and "on_surface" or "on_surface_variant"
+    return (M.configured_bool("high_contrast", false) or M.configured_bool("presentation_mode", false))
+        and "on_surface" or "on_surface_variant"
 end
-M.secondary_text = secondary_text
 
 local state_labels = {
     working = "ui.state_working", searching = "ui.state_searching", solving = "ui.state_solving",
@@ -74,16 +75,23 @@ end
 
 -- The collector already orders rows by duration (history by age). Group only
 -- within a priority band so a project cannot bury another project's request.
-function M.refresh(items)
+function M.refresh(items, target)
+    local mode = noctalia.getConfig("sort_mode")
+    if items == snapshot and mode == sort_mode and target == selected_target then return end
+    snapshot, sort_mode, selected_target = items, mode, target
+    queues = { blocked = {}, waiting = {} }
     sections = {}
     attention_count = 0
     item_count = #items
-    local blocked_first = noctalia.getConfig("sort_mode") == "attention"
+    local blocked_first = mode == "attention"
     local groups = {}
     local found_expanded = false
     for _, item in ipairs(items) do
         local key = section_key(item, blocked_first)
-        if key == "attention" or key == "blocked" then attention_count += 1 end
+        if key == "attention" or key == "blocked" then
+            attention_count += 1
+            table.insert(queues[item.attention], item)
+        end
         if item.id == expanded_id then found_expanded = true end
         local section = sections[key]
         if not section then
@@ -100,14 +108,26 @@ function M.refresh(items)
         end
         table.insert(group.items, item)
     end
+    local function priority(a, b)
+        if a.id == b.id then return false end
+        if a.id == target then return true end
+        if b.id == target then return false end
+        local ai, bi = tonumber(a.idle) or 0, tonumber(b.idle) or 0
+        if ai ~= bi then return ai > bi end
+        return tostring(a.id) < tostring(b.id)
+    end
+    table.sort(queues.blocked, priority)
+    table.sort(queues.waiting, priority)
     if not found_expanded then expanded_id = nil end
     for key in pairs(collapsed) do
         if not groups[key] then collapsed[key] = nil end
     end
 end
 
-function M.animating()
-    return visible_motion
+function M.display_label(item)
+    local choice = noctalia.getConfig("display_label")
+    return (choice == "model" and M.model_name(item.model))
+        or (choice == "agent" and item.agent) or item.project or "terminal"
 end
 
 local function status_label(item)
@@ -123,7 +143,6 @@ end
 local function session_time(item)
     if item.exited ~= nil then return noctalia.tr("ui.exited_ago", { time = M.elapsed(item.exited) }) end
     if item.quiet then return noctalia.tr("ui.idle", { time = M.elapsed(item.idle) }) end
-    return item.duration and M.elapsed(item.duration) or nil
 end
 
 local function valid_progress(completed, total)
@@ -141,8 +160,8 @@ local function choices(item)
             local label = proposition.label or response
             table.insert(rows, ui.row({ key = "choice-" .. index, gap = 8, align = "center" }, {
                 ui.button({
-                    text = response, glyph = "copy", glyphSize = 14, controlSize = "sm",
-                    variant = "outline", tooltip = noctalia.tr("ui.copy_choice", { choice = label }),
+                    text = noctalia.tr("ui.copy_proposal", { choice = response }), glyph = "copy", glyphSize = 14, controlSize = "sm",
+                    variant = "outline", tooltip = noctalia.tr("ui.copy_proposal_help", { choice = label }),
                     onClick = function() M.copy_response(response) end,
                 }),
                 ui.label({ text = label, maxLines = 3, flexGrow = 1, fontSize = 13 }),
@@ -152,7 +171,7 @@ local function choices(item)
     if #rows == 0 then return nil end
     table.insert(rows, ui.row({ align = "center", gap = 8 }, {
         ui.button({
-            text = noctalia.tr("ui.custom_response"), glyph = "copy", glyphSize = 14,
+            text = noctalia.tr("ui.copy_custom_response"), glyph = "copy", glyphSize = 14,
             controlSize = "sm", variant = "ghost", tooltip = noctalia.tr("ui.copy_custom_response"),
             onClick = function() M.copy_response("Custom: ") end,
         }),
@@ -163,18 +182,16 @@ end
 
 local function session_row(item, grouped, options)
     local id = item.id
-    local expanded = expanded_id == id
+    local expanded = options.inbox or expanded_id == id
+    local targeted = options.inbox and id == selected_target
     local attention = needs_attention(item)
     local ended = finished(item)
     local state = M.state_of(item)
-    local moving = not ended and not item.quiet and not attention and state ~= "breathing" and state ~= "listening"
-    if moving then visible_motion = true end
     local accent = (item.status == "failed" or (attention and item.attention == "blocked")) and "error"
         or (attention and "primary" or options.secondary)
     local project = item.project or "terminal"
-    local identity = (options.label == "model" and M.model_name(item.model))
-        or (options.label == "agent" and item.agent) or project
-    local activity = item.activity
+    local identity = M.display_label(item)
+    local activity = options.show_task and item.activity
     if activity == "" or activity == "Working" then activity = nil end
     local task = options.show_task and item.task
     local title = (task and task ~= "" and task) or activity or identity
@@ -184,9 +201,14 @@ local function session_row(item, grouped, options)
     if not grouped and identity ~= project and project ~= title then table.insert(meta, project) end
     local harness = string.upper(item.harness or "omp")
     if harness ~= string.upper(title) and harness ~= string.upper(identity) then table.insert(meta, harness) end
-    local details = { ui.label({ text = title, fontWeight = "bold", fontSize = 14, maxLines = expanded and 3 or 1 }) }
+    local details = {}
+    if targeted then
+        table.insert(details, ui.label({ text = noctalia.tr("ui.attention_target"), fontSize = 12, color = "primary" }))
+    end
+    table.insert(details, ui.label({ text = title, fontWeight = "bold", fontSize = 14,
+        maxLines = (expanded or options.presentation) and 3 or 1 }))
     local subtitle = {}
-    if options.show_attention or ended then
+    if options.show_attention or options.inbox or ended then
         local status = status_label(item)
         if status and status ~= title then
             table.insert(subtitle, ui.label({ text = status, color = accent, fontSize = 12, maxLines = 1 }))
@@ -201,11 +223,25 @@ local function session_row(item, grouped, options)
     end
     if #subtitle > 0 then table.insert(details, ui.row({ gap = 4, align = "center" }, subtitle)) end
     local summary = {
-        options.orb(state, moving),
-        ui.column({ gap = 4, flexGrow = 1 }, details),
+        ui.glyph({ name = "circle", size = 10, color = item.accent or "primary" }),
+        Orb.render({ state = state, size = 22, time = options.time }),
     }
+    if options.inbox then
+        table.insert(summary, ui.glyph({
+            name = item.attention == "blocked" and "alert-triangle" or "clock", size = 16, color = accent,
+        }))
+    end
+    if item.last_activity_time then
+        table.insert(details, ui.label({
+            text = noctalia.tr("ui.attention_last_activity", { time = item.last_activity_time }),
+            color = options.secondary, fontSize = 12, maxLines = 1,
+        }))
+    end
+    table.insert(summary, ui.column({ gap = 4, flexGrow = 1 }, details))
     local time = session_time(item)
-    if time then table.insert(summary, ui.label({ text = time, color = options.secondary, fontSize = 12, maxLines = 1 })) end
+    if time then
+        table.insert(summary, ui.label({ text = time, color = options.secondary, fontSize = 12, maxLines = 1 }))
+    end
     local function toggle()
         expanded_id = if expanded then nil else id
         options.redraw()
@@ -217,12 +253,14 @@ local function session_row(item, grouped, options)
             onClick = function() options.chat(id) end,
         }))
     end
-    table.insert(summary, ui.button({
-        glyph = expanded and "chevron-up" or "chevron-down", glyphSize = 16, controlSize = "sm",
-        variant = "ghost", tooltip = noctalia.tr(expanded and "ui.hide_details" or "ui.show_details"),
-        onClick = toggle,
-    }))
-    local children = { ui.row({ gap = 8, align = "center", onClick = toggle }, summary) }
+    if not options.inbox then
+        table.insert(summary, ui.button({
+            glyph = expanded and "chevron-up" or "chevron-down", glyphSize = 16, controlSize = "sm",
+            variant = "ghost", tooltip = noctalia.tr(expanded and "ui.hide_details" or "ui.show_details"),
+            onClick = toggle,
+        }))
+    end
+    local children = { ui.row({ gap = 8, align = "center", onClick = not options.inbox and toggle or nil }, summary) }
     if options.show_task and not ended and valid_progress(item.todo_completed, item.todo_total) then
         table.insert(children, ui.row({ gap = 8, align = "center" }, {
             ui.progress({
@@ -235,7 +273,7 @@ local function session_row(item, grouped, options)
             }),
         }))
     end
-    if attention then
+    if attention and (options.show_task or not options.panel) then
         local proposals = choices(item)
         if proposals then table.insert(children, proposals) end
     end
@@ -248,11 +286,6 @@ local function session_row(item, grouped, options)
             if intent ~= title and intent ~= activity then table.insert(context, intent) end
         end
         if activity and activity ~= title and activity ~= identity then table.insert(context, activity) end
-        if item.quiet or item.exited ~= nil then
-            if item.duration then table.insert(context, noctalia.tr("ui.started_ago", { time = M.elapsed(item.duration) })) end
-        elseif item.idle ~= nil and item.last_activity_at ~= nil then
-            table.insert(context, noctalia.tr("ui.last_activity", { time = M.elapsed(item.idle) }))
-        end
         if #context > 0 then
             table.insert(children, ui.label({ text = table.concat(context, " · "), maxLines = 3, fontSize = 13, color = options.secondary }))
         end
@@ -264,17 +297,41 @@ local function session_row(item, grouped, options)
                 onClick = function() options.chat(id) end,
             }))
         end
-        if item.cwd then
+        local pin = options.pin and options.pin(item)
+        if pin then table.insert(actions, pin) end
+        local focus = options.focus(item)
+        if focus then table.insert(actions, focus) end
+        table.insert(actions, ui.button({
+            glyph = "activity", glyphSize = 16, text = noctalia.tr("ui.activity_short"),
+            tooltip = noctalia.tr("ui.activity_title"), variant = "ghost", controlSize = "sm",
+            onClick = function() options.activity(item) end,
+        }))
+        if attention and options.panel then
             table.insert(actions, ui.button({
-                glyph = "folder-open", glyphSize = 16, text = noctalia.tr("ui.open_project"),
-                variant = "ghost", controlSize = "sm", enabled = true, tooltip = item.cwd,
+                glyph = "history", glyphSize = 14, variant = "ghost", controlSize = "sm",
+                tooltip = noctalia.tr("ui.recent_activity_read_only"), enabled = not options.busy,
+                onClick = function() options.read_only(id, true) end,
+            }))
+        end
+        if attention and task and task ~= "" then
+            table.insert(actions, ui.button({
+                glyph = "copy", glyphSize = 14, variant = "ghost", controlSize = "sm",
+                tooltip = noctalia.tr("ui.attention_copy_task"),
+                onClick = function() M.copy_response(task) end,
+            }))
+        end
+        if item.cwd and item.cwd ~= "" then
+            table.insert(actions, ui.button({
+                glyph = "folder-open", glyphSize = 16, variant = "ghost", controlSize = "sm",
+                tooltip = noctalia.tr("ui.open_project") .. " · " .. item.cwd,
                 onClick = function() noctalia.runAsync({"xdg-open", item.cwd}) end,
             }))
         end
-        if #actions > 0 then table.insert(children, ui.row({ gap = 8 }, actions)) end
+        table.insert(children, ui.row({ gap = 4, align = "center" }, actions))
     end
     local fill = options.contrast and "surface_container_highest" or "surface_container"
     if attention then fill = accent .. (options.contrast and "/0.20" or "/0.10") end
+    if targeted or options.pinned == id then fill = "primary/0.18" end
     return ui.column({
         key = "session-" .. id, gap = 4, paddingH = 12, paddingV = 8, radius = 12, fill = fill,
         border = options.contrast and (attention and accent or "on_surface") or nil, borderWidth = 1,
@@ -297,35 +354,48 @@ end
 function M.body(options)
     local rows = {}
     local cards = 0
-    visible_motion = false
-    options.label = noctalia.getConfig("display_label")
+    options.presentation = M.configured_bool("presentation_mode", false)
     options.show_task = M.configured_bool("show_task", true)
     options.show_attention = M.configured_bool("show_attention", true)
-    options.contrast = M.configured_bool("high_contrast", false)
+    options.contrast = options.presentation or M.configured_bool("high_contrast", false)
     options.secondary = secondary_text()
-    local filtered = attention_only or M.configured_bool("filter_attention", false)
+    local function add(item, grouped)
+        table.insert(rows, session_row(item, grouped, options))
+        cards += 1
+        if options.inbox or expanded_id == item.id then cards += 1 end
+        if needs_attention(item) and item.propositions then
+            cards += math.ceil(#item.propositions / 2)
+        end
+    end
+    if options.inbox then
+        for _, attention in ipairs({ "blocked", "waiting" }) do
+            local queue = queues[attention]
+            if #queue > 0 then
+                table.insert(rows, ui.label({
+                    text = noctalia.tr(attention == "blocked" and "ui.attention_blocked_group" or "ui.attention_waiting_group",
+                        { count = #queue }),
+                    color = attention == "blocked" and "error" or "secondary", fontWeight = "bold",
+                }))
+                for _, item in ipairs(queue) do add(item, false) end
+            end
+        end
+    end
+    local filtered = options.panel and M.configured_bool("filter_attention", false)
     local multiple = not filtered and ((sections.working and sections.recent)
         or (attention_count > 0 and (sections.working or sections.recent)))
     for _, key in ipairs({ "blocked", "attention", "working", "recent" }) do
         local section = sections[key]
-        if section and (not filtered or key == "attention" or key == "blocked") then
+        if not options.inbox and section and (not filtered or key == "attention" or key == "blocked") then
             if multiple and options.show_attention and not (key == "attention" and sections.blocked) then
                 local label = key == "working" and noctalia.tr("ui.in_progress")
                     or key == "recent" and noctalia.tr("ui.recent") or noctalia.tr("ui.attention_required")
                 table.insert(rows, ui.label({ text = label, fontSize = 13, fontWeight = "bold", color = options.secondary }))
             end
             for _, group in ipairs(section) do
-                local grouped = #group.items > 1
+                local grouped = #group.items > 1 and not options.presentation
                 if grouped then table.insert(rows, group_header(group, options.redraw)) end
                 if not grouped or not collapsed[group.key] then
-                    for _, item in ipairs(group.items) do
-                        table.insert(rows, session_row(item, grouped, options))
-                        cards += 1
-                        if expanded_id == item.id then cards += 1 end
-                        if needs_attention(item) and item.propositions then
-                            cards += math.ceil(#item.propositions / 2)
-                        end
-                    end
+                    for _, item in ipairs(group.items) do add(item, grouped) end
                 end
             end
         end
@@ -340,13 +410,13 @@ function M.body(options)
     end
     -- A retained scroll viewport measures its previous height on Noctalia 5.4.
     -- Short lists need an intrinsic column so the panel can shrink again.
-    return rows, cards > 5 or #rows > 8
+    return rows, cards > (options.presentation and 3 or 4) or #rows > 7
 end
 
 function M.header(options)
     local heading = {
-        ui.glyph({ name = "sparkles", size = 20, color = "primary" }),
-        ui.label({ text = options.title, fontSize = 16, fontWeight = "bold" }),
+        options.icon or ui.glyph({ name = "sparkles", size = 20, color = "primary" }),
+        ui.label({ text = "Agentik", fontSize = 16, fontWeight = "bold" }),
         ui.label({
             text = noctalia.trp("ui.active_agents", options.active), color = secondary_text(),
             fontSize = 12, maxLines = 1, flexGrow = 1,
@@ -358,6 +428,7 @@ function M.header(options)
             variant = "primary", controlSize = "sm", enabled = not options.busy, onClick = options.new,
         }))
     end
+    if options.unpin then table.insert(heading, options.unpin) end
     if options.panel then
         table.insert(heading, ui.button({
             key = "panel-settings", glyph = "settings", variant = "ghost", controlSize = "sm",
@@ -368,34 +439,27 @@ function M.header(options)
             tooltip = noctalia.tr("ui.close"), onClick = "onCloseClicked",
         }))
     end
-    local locked = M.configured_bool("filter_attention", false)
-    local filtered = attention_only or locked
-    local tabs = {}
-    if not locked then
-        table.insert(tabs, ui.button({
+    local tabs = {
+        ui.button({
             key = "panel-tab-sessions", glyph = "list", glyphSize = 16, text = noctalia.tr("ui.sessions"),
-            controlSize = "sm", variant = "ghost", selected = not options.in_chat and not filtered,
-            onClick = function()
-                attention_only = false
-                options.sessions()
-            end,
-        }))
-    end
+            controlSize = "sm", variant = "ghost", selected = options.mode == "sessions" and not options.inbox,
+            onClick = options.sessions,
+        }),
+    }
     if options.chat then
         table.insert(tabs, ui.button({
             key = "panel-tab-chat", glyph = "message-circle", glyphSize = 16, text = noctalia.tr("ui.chat_open"),
-            controlSize = "sm", variant = "ghost", selected = options.in_chat, onClick = options.chat,
+            controlSize = "sm", variant = "ghost", selected = options.mode == "chat", onClick = options.chat,
         }))
     end
     table.insert(tabs, ui.button({
         key = "panel-attention-inbox", glyph = "alert-circle", glyphSize = 16,
-        text = noctalia.tr("ui.attention_inbox") .. " · " .. attention_count,
-        controlSize = "sm", variant = "ghost", selected = not options.in_chat and filtered,
-        onClick = function()
-            attention_only = not locked and (options.in_chat or not attention_only)
-            options.sessions()
-        end,
+        text = noctalia.tr("ui.attention_inbox") .. " · " .. #queues.blocked .. " / " .. #queues.waiting,
+        tooltip = noctalia.tr("ui.attention_counts", { blocked = #queues.blocked, waiting = #queues.waiting }),
+        controlSize = "sm", variant = "ghost", selected = options.mode == "sessions" and options.inbox,
+        onClick = options.attention,
     }))
+    for _, button in ipairs(options.tools) do table.insert(tabs, button) end
     return ui.column({ gap = 8 }, {
         ui.row({ align = "center", gap = 8 }, heading),
         ui.row({ align = "center", gap = 4 }, tabs),

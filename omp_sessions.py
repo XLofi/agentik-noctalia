@@ -14,9 +14,11 @@ import time
 from contextlib import closing
 from pathlib import Path
 
-PILL_IDLE_SECONDS = 30
+PILL_IDLE_SECONDS = 5 * 60
 ACTIVE_SECONDS = 120
 EXITED_WINDOW_SECONDS = 600
+PAUSED_RETENTION_SECONDS = EXITED_WINDOW_SECONDS
+RECENT_OUTCOMES_LIMIT = 8
 JOURNALS = Path.home() / ".omp/agent/sessions"
 HERMES_DB = Path.home() / ".hermes/state.db"
 
@@ -407,16 +409,26 @@ def session(
     if status == "waiting" or (attention == "active" and activity_state(activity) == "listening"):
         attention = "waiting"
     state = activity_state(activity)
-    if status in {"completed", "failed", "cancelled"}:
+    if status in {"blocked", "waiting"}:
+        state = "listening"
+    elif status in {"completed", "failed", "cancelled"}:
         state = "done"
     duration = max(0, int(now - metadata["first_ts"])) if metadata["first_ts"] is not None else max(0, int(age))
+    quiet = (
+        exited is None
+        and status == "running"
+        and attention == "active"
+        and age > PILL_IDLE_SECONDS
+    )
+    if quiet and age > PAUSED_RETENTION_SECONDS:
+        return None
     cwd = metadata["cwd"]
     return {
         "id": path.stem.rsplit("_", 1)[-1], "project": Path(cwd).name if cwd else "terminal",
         "cwd": cwd, "activity": activity[:72], "task": metadata["task"][:72] if metadata["task"] else None,
         "state": state, "status": status, "attention": attention,
         "duration": duration, "idle": max(0, int(age)),
-        "quiet": live is None and exited is None and age > PILL_IDLE_SECONDS,
+        "quiet": quiet,
         "exited": exited,
         "agent": metadata["agent"][:72] if metadata["agent"] else None,
         "model": metadata["model"][:72] if metadata["model"] else None,
@@ -536,7 +548,10 @@ def main(encoded_excluded_projects: str | None = None) -> None:
         for path in JOURNALS.rglob("*.jsonl"):
             resolved = str(path.resolve())
             existing.add(resolved)
-            item = session(path, now, index, live=resolved in live_journals)
+            # An absent journal FD can be a normal gap between OMP writes. Let
+            # session() apply its short grace window before declaring exit.
+            liveness = True if resolved in live_journals else None
+            item = session(path, now, index, live=liveness)
             if item is None:
                 continue
             if item["project"] in excluded or (item["cwd"] and item["cwd"] in excluded):
@@ -551,10 +566,25 @@ def main(encoded_excluded_projects: str | None = None) -> None:
     active_items.extend(active_hermes_sessions(now))
     active_items.sort(key=lambda item: item["duration"])
     quiet_items.sort(key=lambda item: item["idle"])
-    exited_items.sort(key=lambda item: item["exited"])
+    exited_items.sort(key=lambda item: (item["exited"], item["id"]))
     history_slots = max(0, 8 - len(active_items))
     sessions = active_items + (quiet_items + exited_items)[:history_slots]
-    print(json.dumps({"active": len(active_items), "sessions": sessions}))
+    recent_outcomes = [
+        item for item in exited_items
+        if item["status"] in {"completed", "failed", "cancelled"}
+        and 0 <= item["exited"] <= EXITED_WINDOW_SECONDS
+    ][:RECENT_OUTCOMES_LIMIT]
+    for item in active_items + quiet_items + exited_items:
+        recorded_at = item.get("last_activity_at")
+        if recorded_at is not None:
+            item["last_activity_time"] = datetime.datetime.fromtimestamp(
+                recorded_at
+            ).astimezone().strftime("%d/%m/%Y" if now - recorded_at >= 86400 else "%H:%M")
+    print(json.dumps({
+        "active": len(active_items),
+        "sessions": sessions,
+        "recent_outcomes": recent_outcomes,
+    }))
 
 
 if __name__ == "__main__":
